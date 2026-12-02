@@ -33,6 +33,7 @@ namespace DepotDownloader
 
         private static Steam3Session steam3;
         private static CDNClientPool cdnPool;
+        private static string? _authenticatedUsername;
 
         public static DownloadConfig Config
         {
@@ -320,12 +321,14 @@ namespace DepotDownloader
 
         public static bool InitializeSteam3(string username, string password)
         {
-            if (steam3 != null && steam3.IsLoggedOn)
+            if (steam3 != null && steam3.IsLoggedOn &&
+                string.Equals(_authenticatedUsername, username, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
             ShutdownSteam3();
+            _authenticatedUsername = username;
 
             if (AccountSettingsStore.Instance == null)
             {
@@ -364,12 +367,20 @@ namespace DepotDownloader
 
         public static bool InitializeSteam3WithToken(string? username, string? accessToken, uint? loginId = null)
         {
-            if (steam3 != null && steam3.IsLoggedOn)
+            if (string.IsNullOrWhiteSpace(accessToken))
+            {
+                return false;
+            }
+
+            if (steam3 != null && steam3.IsLoggedOn &&
+                !string.IsNullOrWhiteSpace(username) &&
+                string.Equals(_authenticatedUsername, username, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
             ShutdownSteam3();
+            _authenticatedUsername = username;
 
             steam3 = new Steam3Session(
                 new SteamUser.LogOnDetails
@@ -528,6 +539,7 @@ namespace DepotDownloader
             finally
             {
                 steam3 = null;
+                _authenticatedUsername = null;
             }
         }
 
@@ -840,6 +852,13 @@ namespace DepotDownloader
             else
             {
                 await steam3.RequestDepotKey(depotId, appId);
+                if (!steam3.DepotKeys.ContainsKey(depotId) &&
+                    steam3.steamUser?.SteamID?.AccountType != EAccountType.AnonUser &&
+                    await steam3.TryRequestFreeLicenseAsync(appId))
+                {
+                    await steam3.RequestAppInfo(appId, bForce: true);
+                    await steam3.RequestDepotKey(depotId, appId);
+                }
             }            
             if (!steam3.DepotKeys.TryGetValue(depotId, out depotKey))
             {

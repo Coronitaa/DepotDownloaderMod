@@ -49,6 +49,12 @@ public sealed class DepotDownloadRequest
 
     /// <summary>If true, validate existing files against manifest checksums (re-download corrupted chunks only).</summary>
     public bool ValidateExisting { get; init; } = true;
+
+    /// <summary>Optional ephemeral Steam username for authenticated fallback downloads.</summary>
+    public string? SteamUsername { get; init; }
+
+    /// <summary>Optional ephemeral Steam client refresh token for authenticated fallback downloads.</summary>
+    public string? SteamAccessToken { get; init; }
 }
 
 /// <summary>

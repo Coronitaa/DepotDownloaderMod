@@ -54,8 +54,20 @@ public sealed class DepotDownloadEngine : IDepotDownloadEngine
         // 1. Ensure AccountSettingsStore is initialized
         EnsureAccountSettingsLoaded();
 
-        // 2. Ensure Steam3 session is initialized
-        EnsureSteam3Initialized();
+        // 2. Ensure Steam3 session is initialized (anonymous unless explicit ephemeral user token supplied)
+        var useUserAuth = !string.IsNullOrWhiteSpace(request.SteamUsername) &&
+                          !string.IsNullOrWhiteSpace(request.SteamAccessToken);
+        if (useUserAuth)
+        {
+            if (!ContentDownloader.InitializeSteam3WithToken(request.SteamUsername, request.SteamAccessToken))
+            {
+                throw new ContentDownloaderException("Failed to establish authenticated Steam3 session for active Steam user.");
+            }
+        }
+        else
+        {
+            EnsureSteam3Initialized();
+        }
 
         // 3. Load or create state snapshot
         var state = !string.IsNullOrWhiteSpace(request.StateFilePath)
@@ -332,6 +344,13 @@ public sealed class DepotDownloadEngine : IDepotDownloadEngine
             });
 
             throw;
+        }
+        finally
+        {
+            if (useUserAuth)
+            {
+                ContentDownloader.ShutdownSteam3();
+            }
         }
     }
 

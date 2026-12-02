@@ -265,6 +265,20 @@ namespace DepotDownloader
             DepotKeys[depotKey.DepotID] = depotKey.DepotKey;
         }
 
+        public async Task<bool> TryRequestFreeLicenseAsync(uint appId)
+        {
+            if (bAborted || !authenticatedUser) return false;
+            try
+            {
+                var res = await steamApps.RequestFreeLicense(appId);
+                return res.GrantedApps.Contains(appId) || res.GrantedPackages.Count > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
 
         public async Task<ulong> GetDepotManifestRequestCodeAsync(uint depotId, uint appId, ulong manifestId, string branch)
         {

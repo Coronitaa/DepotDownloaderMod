@@ -142,15 +142,19 @@ fn run() -> i32 {
         }
     }
 
-    println!(
-        "Depot {} manifest {}: {} archivos, {} chunks, {} bytes instalados, {} a descargar",
-        manifest.depot_id,
-        manifest.gid,
-        manifest.files.len(),
-        manifest.chunk_count(),
-        manifest.installed_bytes(),
-        manifest.download_bytes()
-    );
+    // Con --json-progress, stdout es solo JSON lines: el resumen
+    // humano contaminaria el stream que consume el supervisor.
+    if !args.json_progress {
+        println!(
+            "Depot {} manifest {}: {} archivos, {} chunks, {} bytes instalados, {} a descargar",
+            manifest.depot_id,
+            manifest.gid,
+            manifest.files.len(),
+            manifest.chunk_count(),
+            manifest.installed_bytes(),
+            manifest.download_bytes()
+        );
+    }
     if args.manifest_only {
         for file in &manifest.files {
             println!(
@@ -182,7 +186,9 @@ fn run() -> i32 {
 
     // Cancelacion: Ctrl+C y linea "cancel" por stdin. EOF de stdin NO
     // cancela en modo CLI interactivo (el usuario puede cerrar stdin);
-    // el proceso es el propio motor: al terminar no queda huerfano.
+    // en modo sidecar (DDM_SIDECAR=1, lo setea el supervisor que nos
+    // spawnea) EOF si cancela: si el padre muere, el pipe se cierra y
+    // el motor no queda huerfano descargando.
     let cancel = CancelToken::new();
     {
         let cancel = cancel.clone();
@@ -190,6 +196,7 @@ fn run() -> i32 {
     }
     {
         let cancel = cancel.clone();
+        let sidecar = std::env::var("DDM_SIDECAR").map(|v| v == "1").unwrap_or(false);
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
             for line in stdin.lock().lines() {
@@ -201,6 +208,9 @@ fn run() -> i32 {
                     Ok(_) => continue,
                     Err(_) => break,
                 }
+            }
+            if sidecar {
+                cancel.cancel();
             }
         });
     }

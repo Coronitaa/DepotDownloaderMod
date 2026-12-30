@@ -67,10 +67,21 @@ formato real + servidor HTTP local, sin credenciales):
 - Sesión CM de Steam: login anónimo/usuario/QR, PICS, depot key y
   manifest request code desde Steam, descubrimiento de CDN, tokens de
   CDN, Workshop (`-pubfile`/`-ugc`) sin manifest local.
-  Fase siguiente: evaluar `steamroom` (MIT OR Apache-2.0, cleanroom, con
-  FFI Diplomat) o `aurelia-steam-vent`/`aurelia-steam-cdn`
-  (GPL-3.0-or-later) como dependencia para esa capa, o implementarla
-  propia sobre el mismo contrato. Nada GPL-2.0-only en ningún caso.
+  Spike slice 9b (2026-12-30, licencias verificadas en fuente):
+  recomendación adoptar `aurelia-steam-vent` 0.9 +
+  `aurelia-steam-cdn` 6.0 (GPL-3.0-or-later) solo para la capa CM
+  detrás de un adaptador propio `src/cm.rs`, bajando chunks con este
+  motor. `steamroom` (MIT OR Apache-2.0) quedó descartado por
+  procedencia cleanroom floja, alcance duplicado y sin linux-arm64
+  en CI. Compilar/ejecutar aurelia en la VM de desarrollo requiere
+  aprobación explícita de Valen (chequeo de riesgo del entorno);
+  prototipo mock del adaptador 4/4. Nada GPL-2.0-only en ningún caso.
+- Integración Blood↔Rust verificada como sidecar acotado (slice 9b):
+  BlueStar Blood supervisa este binario con progreso JSON-lines,
+  cancel por stdin → gracia → kill de grupo, timeout duro y EOF de
+  stdin cancela en modo `DDM_SIDECAR=1` (padre muerto ≠ huérfano);
+  fixture 16 MiB en 0,63 s, RSS pico 32,7 MiB, e2e 22/22. FFI es el
+  paso posterior una vez verificado `std/ffi` de Blood por target.
 - Manifest v4 binario.
 - Delta contra manifest anterior (hoy: resume por state + validate).
 

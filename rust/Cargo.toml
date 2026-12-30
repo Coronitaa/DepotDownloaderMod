@@ -1,0 +1,43 @@
+[package]
+name = "depotdownloader-mod"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "GPL-3.0-or-later"
+description = "Reescritura cleanroom en Rust del motor de depots de DepotDownloaderMod: libreria embebible con FFI C y CLI compatible. Codigo nuevo GPL-3.0-or-later; el codigo .NET historico del repo conserva su licencia y avisos."
+
+[lib]
+name = "depotdownloader_mod"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "DepotDownloaderMod"
+path = "src/main.rs"
+
+# Dependencias: solo licencias compatibles con GPL-3.0-or-later
+# (MIT / Apache-2.0 / BSD-3-Clause). Nada GPL-2.0-only. Auditoria completa
+# del arbol transitivo en README.md (cargo metadata).
+[dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = "0.1"
+sha1 = "0.11"
+ruzstd = "0.9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rs = "0.3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ctrlc = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+
+[dev-dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = "0.1"
+ruzstd = "0.9"

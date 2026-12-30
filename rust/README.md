@@ -50,8 +50,8 @@ Esto es la posición de licencias del proyecto, no asesoría legal.
 
 ## Estado: qué anda y qué no (honesto)
 
-Implementado y testeado con fixture local (manifest sintético en el
-formato real + servidor HTTP local, sin credenciales):
+Implementado y testeado (fixture local + Spacewar en vivo por CM
+anónimo, sin credenciales):
 
 - Parser `.manifest` (secciones + protobuf wire propio, sin dependencia
   de protobuf), filenames cifrados, tamaños exactos.
@@ -61,21 +61,26 @@ formato real + servidor HTTP local, sin credenciales):
   rutas inseguras rechazadas.
 - CLI compatible en flags (incluye el prefijo `--depotdownloader` del
   host de BlueStar) y FFI C con token de cancelación y callback JSON.
+- **Sesión CM anónima** (feature `cm`, default ON): sin `-manifestfile`,
+  el motor resuelve app/depot/branch por PICS, depot key, manifest
+  request code y servidores CDN vía `aurelia-steam-vent` +
+  `aurelia-steam-cdn` (GPL-3.0-or-later) detrás del adaptador propio
+  `src/cm.rs` (ningún tipo de aurelia escapa del módulo; los chunks los
+  baja este motor, con rotación de bases CDN entre reintentos).
+  Timeout corto + retry rotando CM (aurelia no reintenta) y transporte
+  WebSocket propio vía proxy HTTP CONNECT cuando el entorno lo exige
+  (el transporte por defecto de aurelia ignora `https_proxy`).
+  `--no-default-features` deja el motor liviano sin CM.
 
 **Todavía no** (error honesto, exit 4, nunca éxito falso):
 
-- Sesión CM de Steam: login anónimo/usuario/QR, PICS, depot key y
-  manifest request code desde Steam, descubrimiento de CDN, tokens de
-  CDN, Workshop (`-pubfile`/`-ugc`) sin manifest local.
-  Spike slice 9b (2026-12-30, licencias verificadas en fuente):
-  recomendación adoptar `aurelia-steam-vent` 0.9 +
-  `aurelia-steam-cdn` 6.0 (GPL-3.0-or-later) solo para la capa CM
-  detrás de un adaptador propio `src/cm.rs`, bajando chunks con este
-  motor. `steamroom` (MIT OR Apache-2.0) quedó descartado por
+- Login con cuenta/QR/2FA, branch protegida con password y Workshop
+  (`-pubfile`/`-ugc`): error honesto exit 4. La sesión CM disponible
+  es anónima (apps/depots públicos); apps que exigen cuenta o token
+  CDN de cuenta fallan con error explícito.
+  `steamroom` (MIT OR Apache-2.0) quedó descartado como capa CM por
   procedencia cleanroom floja, alcance duplicado y sin linux-arm64
-  en CI. Compilar/ejecutar aurelia en la VM de desarrollo requiere
-  aprobación explícita de Valen (chequeo de riesgo del entorno);
-  prototipo mock del adaptador 4/4. Nada GPL-2.0-only en ningún caso.
+  en CI. Nada GPL-2.0-only en ningún caso.
 - Integración Blood↔Rust verificada como sidecar acotado (slice 9b):
   BlueStar Blood supervisa este binario con progreso JSON-lines,
   cancel por stdin → gracia → kill de grupo, timeout duro y EOF de
@@ -89,6 +94,9 @@ formato real + servidor HTTP local, sin credenciales):
 
 ```bash
 cargo build --release --manifest-path rust/Cargo.toml
+# CM anónimo (sin manifest local ni claves): depot público
+./target/release/DepotDownloaderMod -app 480 -depot 481 -dir ./spacewar --json-progress
+# Manifest + key del usuario contra un CDN base (fixture/LanCache)
 DDM_CDN_BASE=http://127.0.0.1:8080 ./target/release/DepotDownloaderMod \
   -app 730 -depot 731 -manifestfile 731_123.manifest \
   -depotkeys keys.txt -dir ./cs2 --json-progress
@@ -109,6 +117,8 @@ Como librería: ver `include/depotdownloader_mod.h` (FFI) o la API Rust
 | ureq (rustls) | HTTP/HTTPS de chunks | MIT OR Apache-2.0 |
 | serde, serde_json | state de resume / JSON FFI | MIT OR Apache-2.0 |
 | ctrlc | Ctrl+C -> cancelación | MIT OR Apache-2.0 |
+| aurelia-steam-vent, aurelia-steam-cdn (feature `cm`) | sesión CM anónima, PICS, keys, request codes, CDN | GPL-3.0-or-later |
+| tokio, reqwest, tokio-tungstenite/rustls (feature `cm`) | runtime/transporte de la capa CM | MIT / MIT OR Apache-2.0 |
 
 El árbol transitivo completo se audita con `cargo metadata` antes de
 publicar; cualquier crate GPL-2.0-only que aparezca bloquea el release.

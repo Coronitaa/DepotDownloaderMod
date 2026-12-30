@@ -70,8 +70,9 @@ fn build_manifest(depot_id: u32, gid: u64, chunks: &[FixtureChunk]) -> Vec<u8> {
     field_varint(1, depot_id as u64, &mut metadata);
     field_varint(2, gid, &mut metadata);
     let mut out = Vec::new();
-    section(0x1B81_B817, &payload, &mut out);
-    section(0x1F4D_B10B, &metadata, &mut out);
+    section(0x71F6_17D0, &payload, &mut out); // magic real de payload
+    section(0x1F48_12BE, &metadata, &mut out);
+    section(0x1B81_B817, &[0x0a, 0x04, 1, 2, 3, 4], &mut out); // firma
     out.extend_from_slice(&0xD64B_F064u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out
@@ -182,6 +183,8 @@ fn download_cancel_resume() {
         depot_key: None,
         output_dir: out.clone(),
         max_concurrent: 4,
+        cdn_bases: Vec::new(),
+        cdn_auth_token: None,
         cdn_base: cdn.clone(),
         validate: false,
     };

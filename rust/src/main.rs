@@ -36,34 +36,126 @@ fn run() -> i32 {
         return 2;
     }
 
-    // Caminos que requieren sesion CM de Steam (auth anonima/usuario,
-    // PICS, request codes, pubfile/ugc): fase siguiente, error honesto.
-    if args.manifest_file.is_none() {
-        let what = if args.pubfile.is_some() || args.ugc.is_some() {
-            "descarga Workshop (-pubfile/-ugc) sin manifest local"
-        } else {
-            "descarga sin -manifestfile (requiere sesion CM: auth, PICS, manifest request code)"
-        };
+    // Workshop y auth con cuenta todavia no: error honesto, nunca exito falso.
+    if args.pubfile.is_some() || args.ugc.is_some() {
         eprintln!(
-            "error: no implementado todavia en el motor Rust: {what}. \
-             Camino disponible hoy: -manifestfile + -depotkeys + DDM_CDN_BASE."
+            "error: no implementado todavia en el motor Rust: descarga Workshop (-pubfile/-ugc)."
+        );
+        return 4;
+    }
+    if args.username.is_some() || args.qr {
+        eprintln!(
+            "error: no implementado todavia en el motor Rust: login con cuenta/QR. \
+             La sesion CM disponible es anonima (apps/depots publicos)."
         );
         return 4;
     }
 
-    let manifest_path = args.manifest_file.clone().unwrap();
-    let data = match std::fs::read(&manifest_path) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("error: leer manifest {manifest_path}: {e}");
-            return 1;
+    // Cancelacion desde el arranque: tambien cubre la fase CM.
+    let cancel = CancelToken::new();
+    {
+        let cancel = cancel.clone();
+        let _ = ctrlc::set_handler(move || cancel.cancel());
+    }
+    {
+        let cancel = cancel.clone();
+        let sidecar = std::env::var("DDM_SIDECAR")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) if l.trim() == "cancel" => {
+                        cancel.cancel();
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            if sidecar {
+                cancel.cancel();
+            }
+        });
+    }
+
+    // Sin -manifestfile: resolver por sesion CM anonima (feature cm).
+    let mut cm_cdn_bases: Vec<String> = Vec::new();
+    let mut cm_auth_token: Option<String> = None;
+    let mut cm_depot_key: Option<[u8; 32]> = None;
+    let manifest_from_cm = if args.manifest_file.is_none() {
+        #[cfg(feature = "cm")]
+        {
+            let branch = args.branch.clone().unwrap_or_else(|| "public".into());
+            match depotdownloader_mod::cm::resolve_anonymous(
+                args.app_id.unwrap(),
+                args.depot_id,
+                &branch,
+                args.manifest_id,
+                &cancel,
+            ) {
+                Ok(resolved) => {
+                    if !args.json_progress {
+                        println!(
+                            "CM anonimo: app {} depot {} branch {} manifest {} ({} servidores CDN)",
+                            resolved.app_id,
+                            resolved.depot_id,
+                            resolved.branch,
+                            resolved.gid,
+                            resolved.cdn_bases.len()
+                        );
+                    }
+                    cm_cdn_bases = resolved.cdn_bases;
+                    cm_auth_token = resolved.cdn_auth_token;
+                    cm_depot_key = resolved.depot_key;
+                    Some(resolved.manifest)
+                }
+                Err(Error::Cancelled) => {
+                    eprintln!("Cancelado durante la resolucion CM.");
+                    return 3;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            }
         }
+        #[cfg(not(feature = "cm"))]
+        {
+            eprintln!(
+                "error: no implementado en este build (sin feature cm): descarga sin \
+                 -manifestfile. Camino disponible: -manifestfile + -depotkeys + DDM_CDN_BASE."
+            );
+            return 4;
+        }
+    } else {
+        None
     };
-    let mut manifest = match parse_manifest(&data) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
+
+    let manifest_path = args.manifest_file.clone().unwrap_or_default();
+    let mut manifest = match manifest_from_cm {
+        Some(m) => m,
+        None => {
+            let data = match std::fs::read(&manifest_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: leer manifest {manifest_path}: {e}");
+                    return 1;
+                }
+            };
+            // El CDN sirve el manifest en zip; un archivo local puede venir igual.
+            let raw = match unwrap_manifest(&data) {
+                Ok(r) => r,
+                Err(_) => data,
+            };
+            match parse_manifest(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            }
         }
     };
     if manifest.depot_id == 0 {
@@ -81,8 +173,9 @@ fn run() -> i32 {
         }
     }
 
-    // Depot key: archivo -depotkeys o entorno. Nunca argv.
-    let mut depot_key: Option<[u8; 32]> = None;
+    // Depot key: CM anonimo, o archivo -depotkeys / entorno como override.
+    // Nunca argv.
+    let mut depot_key: Option<[u8; 32]> = cm_depot_key;
     if let Some(keys_file) = &args.depot_keys_file {
         match std::fs::read_to_string(keys_file)
             .map_err(|e| Error::Io(format!("leer depotkeys {keys_file}: {e}")))
@@ -167,13 +260,18 @@ fn run() -> i32 {
         return 0;
     }
 
-    let cdn_base = match std::env::var("DDM_CDN_BASE") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ if args.use_lancache => "http://lancache.steamcontent.com".to_string(),
+    let (cdn_base, cdn_bases, cdn_auth_token) = match std::env::var("DDM_CDN_BASE") {
+        Ok(v) if !v.trim().is_empty() => (v, Vec::new(), None),
+        _ if args.use_lancache => (
+            "http://lancache.steamcontent.com".to_string(),
+            Vec::new(),
+            None,
+        ),
+        _ if !cm_cdn_bases.is_empty() => (String::new(), cm_cdn_bases, cm_auth_token),
         _ => {
             eprintln!(
-                "error: no implementado todavia: descubrimiento de CDN sin sesion CM. \
-                 Defini DDM_CDN_BASE (fixture/LanCache) o usa -use-lancache."
+                "error: sin base de CDN: defini DDM_CDN_BASE (fixture/LanCache), \
+                 usa -use-lancache, o descarga sin -manifestfile para resolver por CM."
             );
             return 4;
         }
@@ -184,37 +282,7 @@ fn run() -> i32 {
             .unwrap_or_else(|| format!("depots/{}/{}", manifest.depot_id, manifest.gid)),
     );
 
-    // Cancelacion: Ctrl+C y linea "cancel" por stdin. EOF de stdin NO
-    // cancela en modo CLI interactivo (el usuario puede cerrar stdin);
-    // en modo sidecar (DDM_SIDECAR=1, lo setea el supervisor que nos
-    // spawnea) EOF si cancela: si el padre muere, el pipe se cierra y
-    // el motor no queda huerfano descargando.
-    let cancel = CancelToken::new();
-    {
-        let cancel = cancel.clone();
-        let _ = ctrlc::set_handler(move || cancel.cancel());
-    }
-    {
-        let cancel = cancel.clone();
-        let sidecar = std::env::var("DDM_SIDECAR").map(|v| v == "1").unwrap_or(false);
-        std::thread::spawn(move || {
-            let stdin = std::io::stdin();
-            for line in stdin.lock().lines() {
-                match line {
-                    Ok(l) if l.trim() == "cancel" => {
-                        cancel.cancel();
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-            if sidecar {
-                cancel.cancel();
-            }
-        });
-    }
-
+    // Cancelacion ya armada arriba (cubre CM + descarga).
     let json_progress = args.json_progress;
     let last_emit = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
     let started = Instant::now();
@@ -226,6 +294,8 @@ fn run() -> i32 {
         output_dir,
         max_concurrent: args.max_downloads,
         cdn_base,
+        cdn_bases,
+        cdn_auth_token,
         validate: args.validate,
     };
     let result = depotdownloader_mod::download(&request, &cancel, &|event| match event {
@@ -310,4 +380,15 @@ fn run() -> i32 {
             1
         }
     }
+}
+
+/// Desenvuelve el zip en el que el CDN sirve el manifest, si aplica.
+#[cfg(feature = "cm")]
+fn unwrap_manifest(data: &[u8]) -> Result<Vec<u8>, Error> {
+    depotdownloader_mod::cm::unwrap_manifest_container(data)
+}
+
+#[cfg(not(feature = "cm"))]
+fn unwrap_manifest(data: &[u8]) -> Result<Vec<u8>, Error> {
+    Ok(data.to_vec())
 }

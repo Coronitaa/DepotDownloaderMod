@@ -47,10 +47,10 @@ Opciones compatibles con el CLI historico:
   -app <#>              AppID a descargar
   -depot <#>            DepotID especifico
   -manifest <id>        ManifestID (requiere -depot)
-  -manifestfile <file>  Manifest local .manifest (bypassea el request code)
+  -manifestfile <file>  Manifest local .manifest (sin esto: sesion CM anonima)
   -depotkeys <file>     Archivo de claves depotId;hexKey por linea
   -dir <path>           Carpeta destino
-  -username <user>      Usuario Steam (sesion CM: fase siguiente)
+  -username <user>      Usuario Steam (login con cuenta: todavia no)
   -pubfile <#>          PublishedFileId de Workshop
   -ugc <#>              UGC ID de Workshop
   -branch <name>        Rama (default public)
@@ -69,9 +69,10 @@ Opciones compatibles con el CLI historico:
   -V, --version         Version
 
 Entorno:
-  DDM_CDN_BASE          Base del CDN de chunks (fixture local / LanCache).
-                        Sin esto y sin sesion CM no hay descubrimiento de
-                        CDN en esta version: error honesto, nunca exito falso.
+  DDM_CDN_BASE          Base del CDN de chunks (fixture local / LanCache),
+                        override del descubrimiento CM. Sin -manifestfile la
+                        sesion CM anonima resuelve PICS, depot key, request
+                        code y servidores CDN (apps/depots publicos).
   DDM_DEPOT_KEY         Depot key hex por entorno (alternativa a -depotkeys).
 
 Cancelacion: Ctrl+C, o escribir 'cancel' en stdin. El proceso siempre

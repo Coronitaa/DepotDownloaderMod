@@ -6,12 +6,17 @@
 
 use crate::Error;
 
-pub const MAGIC_PAYLOAD_V5: u32 = 0x1B81_B817;
-pub const MAGIC_METADATA: u32 = 0x1F4D_B10B;
-pub const MAGIC_METADATA_V4: u32 = 0x1F48_12BE;
-pub const MAGIC_SIGNATURE: u32 = 0x1B81_B813;
+/// Magics de seccion del contenedor `.manifest` real que sirve el CDN
+/// (verificado en vivo contra Spacewar 481, 2026-12-30): payload
+/// protobuf, metadata protobuf, firma y fin.
+pub const MAGIC_PAYLOAD: u32 = 0x71F6_17D0;
+/// En manifests reales es la seccion de firma. Fixtures viejos lo usaban
+/// como payload: se acepta como payload solo si es la primera seccion.
+pub const MAGIC_PAYLOAD_LEGACY: u32 = 0x1B81_B817;
+pub const MAGIC_METADATA: u32 = 0x1F48_12BE;
+pub const MAGIC_METADATA_LEGACY: u32 = 0x1F4D_B10B;
+pub const MAGIC_SIGNATURE: u32 = 0x1B81_B817;
 pub const MAGIC_END: u32 = 0xD64B_F064;
-pub const MAGIC_V4: u32 = 0x71F6_17D0;
 
 /// Flags de archivo del manifest (bits observables del formato).
 pub mod flags {
@@ -224,7 +229,11 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
     let first_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
     if !matches!(
         first_magic,
-        MAGIC_PAYLOAD_V5 | MAGIC_METADATA | MAGIC_METADATA_V4 | MAGIC_SIGNATURE | MAGIC_V4
+        MAGIC_PAYLOAD
+            | MAGIC_PAYLOAD_LEGACY
+            | MAGIC_METADATA
+            | MAGIC_METADATA_LEGACY
+            | MAGIC_SIGNATURE
     ) {
         // Payload pelado.
         parse_payload(data, &mut manifest)?;
@@ -236,6 +245,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
         return Ok(manifest);
     }
     let mut pos = 0usize;
+    let mut section_index = 0usize;
     while pos + 8 <= data.len() {
         let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
         if magic == MAGIC_END {
@@ -249,14 +259,12 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
             .ok_or_else(|| Error::Manifest("seccion fuera de rango".into()))?;
         let section = &data[start..end];
         match magic {
-            MAGIC_PAYLOAD_V5 => parse_payload(section, &mut manifest)?,
-            MAGIC_METADATA | MAGIC_METADATA_V4 => parse_metadata(section, &mut manifest)?,
-            MAGIC_SIGNATURE => {}
-            MAGIC_V4 => {
-                return Err(Error::Manifest(
-                    "manifest v4 binario no soportado en esta version".into(),
-                ))
-            }
+            MAGIC_PAYLOAD => parse_payload(section, &mut manifest)?,
+            // Firma en manifests reales; payload solo en fixtures viejos
+            // donde era la primera (y unica) seccion de payload.
+            MAGIC_SIGNATURE if section_index > 0 => {}
+            MAGIC_PAYLOAD_LEGACY => parse_payload(section, &mut manifest)?,
+            MAGIC_METADATA | MAGIC_METADATA_LEGACY => parse_metadata(section, &mut manifest)?,
             other => {
                 return Err(Error::Manifest(format!(
                     "magic de seccion desconocido {other:#010x}"
@@ -264,6 +272,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
             }
         }
         pos = end;
+        section_index += 1;
     }
     if manifest.files.is_empty() {
         return Err(Error::Manifest("manifest sin archivos".into()));

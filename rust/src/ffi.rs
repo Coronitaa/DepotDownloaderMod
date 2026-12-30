@@ -93,6 +93,8 @@ fn run_json(
             .unwrap_or(crate::engine::DEFAULT_MAX_CONCURRENT as u64)
             as usize,
         cdn_base,
+        cdn_bases: Vec::new(),
+        cdn_auth_token: None,
         validate: req
             .get("validate")
             .and_then(|v| v.as_bool())

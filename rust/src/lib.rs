@@ -11,6 +11,8 @@
 
 pub mod chunk;
 pub mod cli;
+#[cfg(feature = "cm")]
+pub mod cm;
 pub mod engine;
 pub mod ffi;
 pub mod manifest;

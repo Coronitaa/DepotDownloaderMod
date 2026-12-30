@@ -74,6 +74,12 @@ pub struct DownloadRequest {
     /// `http://127.0.0.1:PORT`. La URL del chunk es
     /// `{cdn_base}/depot/{depot_id}/chunk/{sha_hex}`.
     pub cdn_base: String,
+    /// Bases CDN alternativas en orden de preferencia (descubrimiento CM).
+    /// Si no esta vacio manda sobre `cdn_base`; cada chunk rota de base
+    /// entre reintentos.
+    pub cdn_bases: Vec<String>,
+    /// Token de autorizacion CDN (secreto, va como query; nunca loguear).
+    pub cdn_auth_token: Option<String>,
     /// Re-verificar archivos existentes por SHA-1 y re-descargar los que
     /// no coincidan, ignorando el state de resume para esos archivos.
     pub validate: bool,
@@ -147,10 +153,11 @@ fn file_sha1(path: &Path) -> Option<[u8; 20]> {
 
 fn fetch_chunk(
     agent: &ureq::Agent,
-    url: &str,
+    urls: &[String],
     max_bytes: u64,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, Error> {
+    // La URL puede llevar auth token: los errores nunca la incluyen.
     let mut last_err = String::new();
     for attempt in 0..3u32 {
         if cancel.is_cancelled() {
@@ -159,6 +166,7 @@ fn fetch_chunk(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(200 * (attempt as u64)));
         }
+        let url = &urls[(attempt as usize) % urls.len()];
         match agent.get(url).call() {
             Ok(mut resp) => {
                 let read = resp
@@ -175,10 +183,11 @@ fn fetch_chunk(
                         }
                         return Ok(bytes);
                     }
-                    Err(e) => last_err = format!("lectura de chunk: {e}"),
+                    Err(_) => last_err = "lectura de chunk interrumpida".into(),
                 }
             }
-            Err(e) => last_err = format!("GET chunk: {e}"),
+            Err(ureq::Error::StatusCode(code)) => last_err = format!("GET chunk HTTP {code}"),
+            Err(_) => last_err = "GET chunk: error de transporte".into(),
         }
     }
     Err(Error::Network(last_err))
@@ -296,12 +305,20 @@ pub fn download(
     // Provider TLS ring (sin aws-lc/CMake: cross-compile a arm64/Windows
     // sin toolchain C pesada). Idempotente: si ya hay uno, se respeta.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cdn_base = request.cdn_base.trim_end_matches('/').to_string();
+    let cdn_bases: Vec<String> = if request.cdn_bases.is_empty() {
+        vec![request.cdn_base.trim_end_matches('/').to_string()]
+    } else {
+        request
+            .cdn_bases
+            .iter()
+            .map(|b| b.trim_end_matches('/').to_string())
+            .collect()
+    };
     // Un CDN loopback (fixture/LanCache local) va directo, nunca por el
     // proxy del entorno; para hosts remotos se respeta el proxy del SO.
-    let loopback = cdn_base.contains("://127.0.0.1")
-        || cdn_base.contains("://localhost")
-        || cdn_base.contains("://[::1]");
+    let loopback = cdn_bases.iter().all(|b| {
+        b.contains("://127.0.0.1") || b.contains("://localhost") || b.contains("://[::1]")
+    });
     let mut config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .timeout_connect(Some(Duration::from_secs(15)));
@@ -345,7 +362,8 @@ pub fn download(
             let downloaded = downloaded.clone();
             let handles = handles.clone();
             let agent = agent.clone();
-            let cdn_base = cdn_base.clone();
+            let cdn_bases = cdn_bases.clone();
+            let cdn_auth_token = request.cdn_auth_token.clone();
             let state_file = state_file.clone();
             let depot_key = request.depot_key;
             let cancel = cancel.clone();
@@ -359,11 +377,21 @@ pub fn download(
                 };
                 let Ok(job) = job else { return };
                 let sha_hex = hex(&job.sha);
-                let url = format!("{cdn_base}/depot/{depot_id}/chunk/{sha_hex}");
+                let urls: Vec<String> = cdn_bases
+                    .iter()
+                    .map(|base| {
+                        let mut url = format!("{base}/depot/{depot_id}/chunk/{sha_hex}");
+                        if let Some(token) = &cdn_auth_token {
+                            url.push('?');
+                            url.push_str(token);
+                        }
+                        url
+                    })
+                    .collect();
                 let max_bytes = (job.cb_compressed as u64)
                     .saturating_mul(2)
                     .clamp(64 * 1024, MAX_CHUNK_BYTES);
-                let result = fetch_chunk(&agent, &url, max_bytes, &cancel).and_then(|bytes| {
+                let result = fetch_chunk(&agent, &urls, max_bytes, &cancel).and_then(|bytes| {
                     chunk::process_chunk(
                         &bytes,
                         depot_key.as_ref(),

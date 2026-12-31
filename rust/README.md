@@ -44,8 +44,9 @@ Esto es la posición de licencias del proyecto, no asesoría legal.
   (`depotId;hexKey` por línea) o entorno `DDM_DEPOT_KEY`; contraseña de
   cuenta por `DDM_PASSWORD`, `DDM_PASSWORD_FILE` o prompt sin eco (ver
   «Login con cuenta»); password de branch por entorno
-  `DDM_BRANCH_PASSWORD` o prompt TTY sin eco; `-password` y
-  `-branchpassword` por argv se rechazan sin filtrar el valor. TLS con
+  `DDM_BRANCH_PASSWORD` o prompt TTY sin eco (en el FFI, dentro del
+  JSON de request en proceso); `-password` y `-branchpassword` por
+  argv se rechazan sin filtrar el valor. TLS con
   rustls (ureq), sin OpenSSL del sistema.
 - **Delta entre manifests**: al completar se persiste el manifest
   instalado (`<destino>/.DepotDownloader/manifest-<depot>-<gid>.json` +
@@ -81,6 +82,25 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   rutas inseguras rechazadas.
 - CLI compatible en flags (incluye el prefijo `--depotdownloader` del
   host de BlueStar) y FFI C con token de cancelación y callback JSON.
+  El FFI (`ddm_download_json`, contrato en
+  `include/depotdownloader_mod.h`) acepta dos formas de request: con
+  `manifest_file` el camino histórico (manifest local + `cdn_base`
+  obligatoria, `branch_password` rechazada con código 4) y sin
+  `manifest_file` con `app_id` la **resolución CM anónima** (feature
+  `cm`): `depot_id`/`branch` (default `public`)/`manifest_id`
+  opcionales, `output_dir` requerido, `max_concurrent`/`validate`/
+  `delta`/`delete_obsolete`/`record_installed` como siempre,
+  `branch_password` opcional en proceso vía JSON (nunca logueada ni
+  en errores/eventos, sin prompt ni entorno), `depot_key_hex`
+  override de la key resuelta y `cdn_base` override como única base
+  en vez de las descubiertas (sin token CDN). Antes de `started`
+  emite `{"event":"resolved","app_id":N,"depot_id":N,"branch":"...",
+  "gid":N,"cdn_bases":N}` sin secretos (`cdn_bases` efectivo: 1 con
+  override); el token cancela también durante la resolución. Sin
+  feature `cm` el camino CM sale 4 honesto. Cuenta
+  (`username`/`password`) y Workshop (`pubfile`/`ugc`) por FFI no
+  están expuestos: código 4 sin tocar la red. Códigos FFI: 0 ok, 1
+  error, 2 config, 3 cancelado, 4 no implementado, 5 autenticación.
 - **Sesión CM única, anónima o con cuenta** (feature `cm`, default ON):
   sin `-manifestfile`, el motor entra anónimo o con `-username` (ver
   «Login con cuenta») por una sola costura (`Session` en `src/cm.rs`) y
@@ -158,8 +178,10 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   BlueStar Blood supervisa este binario con progreso JSON-lines,
   cancel por stdin → gracia → kill de grupo, timeout duro y EOF de
   stdin cancela en modo `DDM_SIDECAR=1` (padre muerto ≠ huérfano);
-  fixture 16 MiB en 0,63 s, RSS pico 32,7 MiB, e2e 22/22. FFI es el
-  paso posterior una vez verificado `std/ffi` de Blood por target.
+  fixture 16 MiB en 0,63 s, RSS pico 32,7 MiB, e2e 22/22. El FFI con
+  resolución CM anónima ya está implementado de este lado (ver
+  arriba); enlazarlo desde Blood y verificar `std/ffi` por target es
+  el frente siguiente, todavía no verificado en vivo desde Blood.
 - Interop con instalaciones de DepotDownloader (`depot.config` no se
   lee): el primer update reusa por verificación en disco, sin borrado
   de obsoletos hasta tener manifest anterior propio.
@@ -233,6 +255,16 @@ DDM_CDN_BASE=http://127.0.0.1:8080 ./target/release/DepotDownloaderMod \
 
 Como librería: ver `include/depotdownloader_mod.h` (FFI) o la API Rust
 (`depotdownloader_mod::{download, DownloadRequest, CancelToken}`).
+Request FFI CM anónimo (Spacewar) y eventos:
+
+```json
+{"app_id":480,"depot_id":481,"output_dir":"./spacewar"}
+{"event":"resolved","app_id":480,"depot_id":481,"branch":"public","gid":123,"cdn_bases":7}
+{"event":"started","total_bytes":0,"total_chunks":0,"skipped_chunks":0}
+```
+
+(`gid`/`cdn_bases` de ejemplo; siguen `progress`/`done` como en el
+camino con `manifest_file`.)
 
 ## Dependencias directas
 

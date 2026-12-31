@@ -1,9 +1,10 @@
 //! Parser de CLI compatible con los flags observables del
 //! DepotDownloaderMod .NET (los que BlueStar y los usuarios ya usan).
 //! Los secretos nunca se aceptan por argv en los caminos nuevos: la
-//! depot key viene del archivo `-depotkeys` y el token, cuando exista
-//! sesion CM, por stdin/entorno. `-password` se parsea por compatibilidad
-//! pero se rechaza con error explicito.
+//! depot key viene del archivo `-depotkeys`; la contraseña de cuenta
+//! llega por `DDM_PASSWORD`, `DDM_PASSWORD_FILE` o prompt sin eco en la
+//! terminal, y el refresh token vive en el almacén de sesión (ver
+//! `auth`). `-password` se parsea por compatibilidad pero se rechaza.
 
 use crate::Error;
 
@@ -16,6 +17,7 @@ pub struct CliArgs {
     pub depot_keys_file: Option<String>,
     pub dir: Option<String>,
     pub username: Option<String>,
+    pub login_id: Option<u32>,
     pub pubfile: Option<u64>,
     pub ugc: Option<u64>,
     pub branch: Option<String>,
@@ -34,6 +36,9 @@ pub struct CliArgs {
     pub all_languages: bool,
     pub debug: bool,
     pub json_progress: bool,
+    pub previous_manifest: Option<String>,
+    pub no_delta: bool,
+    pub no_delete: bool,
     pub version: bool,
     pub help: bool,
 }
@@ -42,28 +47,47 @@ pub const HELP: &str = "\
 DepotDownloaderMod (Rust) - motor de depots de Steam
 
 Uso: DepotDownloaderMod -app <id> [opciones]
+     DepotDownloaderMod [-app <id>] -pubfile <id> -dir <path>   (Workshop)
+     DepotDownloaderMod -app <id> -ugc <id> -dir <path>        (Workshop)
 
 Opciones compatibles con el CLI historico:
   -app <#>              AppID a descargar
   -depot <#>            DepotID especifico
   -manifest <id>        ManifestID (requiere -depot)
-  -manifestfile <file>  Manifest local .manifest (sin esto: sesion CM anonima)
+  -manifestfile <file>  Manifest local .manifest (sin esto: sesion CM
+                        anonima o con cuenta segun -username)
   -depotkeys <file>     Archivo de claves depotId;hexKey por linea
   -dir <path>           Carpeta destino
-  -username <user>      Usuario Steam (login con cuenta: todavia no)
-  -pubfile <#>          PublishedFileId de Workshop
-  -ugc <#>              UGC ID de Workshop
+  -username <user>      Usuario Steam: login con cuenta (password por
+                        DDM_PASSWORD, DDM_PASSWORD_FILE o prompt sin eco;
+                        token guardado si hubo -remember-password).
+                        Aplica a depot, branch protegida y Workshop.
+  -loginid <#>          ID de sesion CM (default: estable propio, != 0)
+  -no-mobile            No esperar confirmacion en la app; pedir codigo Guard
+  -pubfile <#>          PublishedFileId de Workshop: resuelve el item por CM
+                        (legacy file_url = descarga directa; moderno = depot
+                        de workshop). -app puede omitirse: sale del item.
+                        Tiene precedencia sobre -ugc si vienen ambos.
+  -ugc <#>              UGC ID de Workshop: con -username pide UGC details
+                        por CM (legacy); en sesion anonima trata el id como
+                        manifest gid del depot de workshop (requiere -app;
+                        Steam no entrega UGC details a anonimo, el legacy
+                        se baja con -pubfile)
   -branch <name>        Rama (default public)
   -os <os>              windows | macos | linux
   -osarch <arch>        32 | 64
   -language <lang>      Idioma preferido (default english)
   -filelist <file>      Filtro de archivos
   -validate             Verificar archivos existentes por SHA-1
+  -previous-manifest <file>  Manifest anterior para delta (.manifest v4/v5 o JSON guardado)
+  -no-delta             Sin reuso delta (descarga completa; igual registra el instalado)
+  -no-delete            No borrar archivos obsoletos del manifest anterior
   -manifest-only        Solo mostrar el manifest, sin descargar chunks
   -max-downloads <#>    Chunks concurrentes (default 8, max 32)
   -use-lancache         Rutear por LanCache local
-  -remember-password    Persistir token de sesion
-  -qr                   Login por QR
+  -remember-password    Persistir refresh token en el almacen de sesion
+  -qr                   Login por QR (no soportado: aurelia-steam-vent
+                        0.9.0 no expone QR; usar -username)
   -debug                Log detallado
   --json-progress       Progreso como JSON lines en stdout
   -V, --version         Version
@@ -71,9 +95,30 @@ Opciones compatibles con el CLI historico:
 Entorno:
   DDM_CDN_BASE          Base del CDN de chunks (fixture local / LanCache),
                         override del descubrimiento CM. Sin -manifestfile la
-                        sesion CM anonima resuelve PICS, depot key, request
-                        code y servidores CDN (apps/depots publicos).
+                        sesion CM (anonima o con cuenta) resuelve PICS,
+                        depot key, request code y servidores CDN.
   DDM_DEPOT_KEY         Depot key hex por entorno (alternativa a -depotkeys).
+  DDM_PASSWORD          Contrasena de la cuenta -username (nunca argv).
+  DDM_PASSWORD_FILE     Archivo con la contrasena (recomendado 0600).
+  DDM_GUARD_CODE        Codigo Steam Guard de un solo uso.
+  DDM_SESSION_FILE      Ruta del almacen de sesion (refresh token +
+                        guard_data por cuenta, JSON 0600 en Unix).
+                        Default: $XDG_DATA_HOME/depotdownloader-mod/session.json
+                        o ~/.local/share/... (Windows: %APPDATA%\\DepotDownloaderMod).
+  DDM_SIDECAR=1         Modo sidecar: stdin es cancelacion, sin prompts;
+                        login solo con token guardado o DDM_PASSWORD(_FILE).
+  DDM_BRANCH_PASSWORD   Password de branch protegida por entorno (nunca argv;
+                        sin entorno, prompt por TTY sin eco si hay terminal).
+                        -branchpassword por argv se rechaza como -password.
+
+Workshop: en sesion anonima descargan los items legacy y los de apps
+gratuitas/que permiten anonimo; un item de juego pago falla con error
+honesto (exit 1, No valid depot key / No manifest request code) y con
+-username de una cuenta duena baja por la misma sesion. -depotkeys
+acepta la clave indexada por depot de workshop o por appId. Sin -dir,
+el depot va a depots/<depot>/<gid> y el legacy a workshop/<app>/<item>/.
+Salidas: 0 ok, 1 error, 2 uso/config, 3 cancelado, 4 no implementado
+(QR, branch protegida sin password), 5 fallo de autenticacion.
 
 Cancelacion: Ctrl+C, o escribir 'cancel' en stdin. El proceso siempre
 termina y deja state de resume; nunca quedan procesos huerfanos.
@@ -127,7 +172,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, Error> {
             "-password" => {
                 return Err(Error::Config(
                     "-password por argv no se acepta (visible en la lista de procesos); \
-                     el login interactivo llega con la sesion CM"
+                     usa DDM_PASSWORD, DDM_PASSWORD_FILE o el prompt sin eco"
                         .into(),
                 ))
             }
@@ -146,21 +191,35 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, Error> {
                 )
             }
             "-branch" => out.branch = Some(next_value(args, &mut i, arg)?.into()),
-            "-branchpassword" | "-apptoken" | "-packagetoken" => {
-                // Se consumen por compatibilidad de parseo pero no se
-                // guardan ni se usan hasta que exista sesion CM; avisar.
-                let _ = next_value(args, &mut i, arg)?;
-                eprintln!(
-                    "aviso: {arg} se ignora en esta version (sin sesion CM todavia); \
-                     no pases secretos por argv"
-                );
+            "-branchpassword" => {
+                return Err(Error::Config(
+                    "-branchpassword por argv no se acepta (visible en la lista de \
+                     procesos); pasa la password por DDM_BRANCH_PASSWORD o el prompt \
+                     por TTY"
+                        .into(),
+                ))
             }
+            "-apptoken" | "-packagetoken" => {
+                // Se consumen por compatibilidad de parseo pero no se
+                // guardan ni se usan; avisar.
+                let _ = next_value(args, &mut i, arg)?;
+                eprintln!("aviso: {arg} se ignora en esta version; no pases secretos por argv");
+            }
+            "-previous-manifest" => {
+                out.previous_manifest = Some(next_value(args, &mut i, arg)?.into())
+            }
+            "-no-delta" => out.no_delta = true,
+            "-no-delete" => out.no_delete = true,
             "-os" => out.os = Some(next_value(args, &mut i, arg)?.into()),
             "-osarch" => out.osarch = Some(next_value(args, &mut i, arg)?.into()),
             "-language" => out.language = Some(next_value(args, &mut i, arg)?.into()),
             "-filelist" => out.filelist = Some(next_value(args, &mut i, arg)?.into()),
             "-loginid" => {
-                let _ = next_value(args, &mut i, arg)?;
+                out.login_id = Some(
+                    next_value(args, &mut i, arg)?
+                        .parse()
+                        .map_err(|_| Error::Config("-loginid debe ser un numero".into()))?,
+                )
             }
             "-max-downloads" => {
                 out.max_downloads = next_value(args, &mut i, arg)?
@@ -186,4 +245,69 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, Error> {
         i += 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn username_loginid_y_flags_auth() {
+        let a = parse_args(&args(&[
+            "-app",
+            "480",
+            "-username",
+            "cuenta",
+            "-loginid",
+            "42",
+            "-remember-password",
+            "-no-mobile",
+        ]))
+        .unwrap();
+        assert_eq!(a.username.as_deref(), Some("cuenta"));
+        assert_eq!(a.login_id, Some(42));
+        assert!(a.remember_password && a.no_mobile && !a.qr);
+        assert!(parse_args(&args(&["-app", "480", "-loginid", "x"])).is_err());
+    }
+
+    #[test]
+    fn password_por_argv_rechazada_sin_filtrar() {
+        let err = parse_args(&args(&["-app", "480", "-password", "secreta"]))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secreta"), "{err}");
+        assert!(err.contains("DDM_PASSWORD"), "{err}");
+    }
+
+    #[test]
+    fn branchpassword_por_argv_rechazada_sin_filtrar() {
+        let err = parse_args(&args(&["-app", "480", "-branchpassword", "secreta"]))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secreta"), "{err}");
+        assert!(err.contains("DDM_BRANCH_PASSWORD"), "{err}");
+    }
+
+    #[test]
+    fn flags_workshop_y_delta() {
+        let a = parse_args(&args(&[
+            "-pubfile",
+            "123",
+            "-ugc",
+            "456",
+            "-previous-manifest",
+            "prev.manifest",
+            "-no-delta",
+            "-no-delete",
+        ]))
+        .unwrap();
+        assert_eq!(a.pubfile, Some(123));
+        assert_eq!(a.ugc, Some(456));
+        assert_eq!(a.previous_manifest.as_deref(), Some("prev.manifest"));
+        assert!(a.no_delta && a.no_delete);
+    }
 }

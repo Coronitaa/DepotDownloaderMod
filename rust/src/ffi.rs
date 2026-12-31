@@ -79,9 +79,30 @@ fn run_json(
         })?;
         for file in &mut manifest.files {
             file.filename = crate::chunk::decrypt_filename(&file.filename, &key)?;
+            if let Some(target) = &file.linktarget {
+                file.linktarget = Some(crate::chunk::decrypt_filename(target, &key)?);
+            }
         }
         manifest.filenames_encrypted = false;
     }
+    // branch_password en proceso (no argv): el FFI todavia no resuelve
+    // por CM, asi que aceptarla en silencio seria fingir. Error honesto.
+    if req.get("branch_password").is_some() {
+        return Err(crate::Error::NotImplemented(
+            "branch_password por FFI requiere resolucion CM, todavia no expuesta en FFI".into(),
+        ));
+    }
+    let delta = req.get("delta").and_then(|v| v.as_bool()).unwrap_or(true);
+    let output_path = PathBuf::from(&output_dir);
+    let previous = if !delta {
+        None
+    } else if let Some(path) = get_str("previous_manifest_file") {
+        Some(crate::delta::load_previous_manifest_file(
+            std::path::Path::new(&path),
+        )?)
+    } else {
+        crate::delta::load_installed_manifest(&output_path, manifest.depot_id)
+    };
     let request = DownloadRequest {
         app_id: req.get("app_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         manifest,
@@ -99,6 +120,17 @@ fn run_json(
             .get("validate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        previous,
+        branch: get_str("branch").unwrap_or_else(|| "public".into()),
+        delta,
+        delete_obsolete: req
+            .get("delete_obsolete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        record_installed: req
+            .get("record_installed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     };
     let report = crate::engine::download(&request, cancel, &|event| {
         let json = match event {
@@ -116,6 +148,11 @@ fn run_json(
             } => serde_json::json!({"event":"progress","done_bytes":done_bytes,
                 "total_bytes":total_bytes,"done_chunks":done_chunks,
                 "total_chunks":total_chunks}),
+            ProgressEvent::DeltaReuse {
+                reused_chunks,
+                total_reusable,
+            } => serde_json::json!({"event":"delta_reuse","reused_chunks":reused_chunks,
+                "total_reusable":total_reusable}),
             ProgressEvent::FileCompleted { path } => {
                 serde_json::json!({"event":"file_completed","path":path})
             }
@@ -125,7 +162,12 @@ fn run_json(
     emit(
         &serde_json::json!({"event":"done","downloaded_bytes":report.downloaded_bytes,
             "total_bytes":report.total_bytes,"chunks_downloaded":report.chunks_downloaded,
-            "chunks_skipped":report.chunks_skipped,"files_completed":report.files_completed})
+            "chunks_skipped":report.chunks_skipped,"files_completed":report.files_completed,
+            "chunks_reused_delta":report.chunks_reused_delta,"bytes_saved":report.bytes_saved,
+            "files_unchanged":report.files_unchanged,"files_added":report.files_added,
+            "files_changed":report.files_changed,"files_removed":report.files_removed,
+            "removal_errors":report.removal_errors,"delta_used":report.delta_used,
+            "previous_gid":report.previous_gid})
         .to_string(),
     );
     Ok(())

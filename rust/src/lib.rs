@@ -9,14 +9,18 @@
 //! codigo .NET historico del repositorio, que conserva su licencia y
 //! avisos originales. Ver `rust/README.md`.
 
+pub mod auth;
 pub mod chunk;
 pub mod cli;
 #[cfg(feature = "cm")]
 pub mod cm;
+pub mod delta;
 pub mod engine;
 pub mod ffi;
 pub mod manifest;
+pub mod workshop;
 
+pub use delta::{diff_manifests, ManifestDiff};
 pub use engine::{
     download, CancelToken, DownloadReport, DownloadRequest, ProgressEvent, DEFAULT_MAX_CONCURRENT,
 };
@@ -31,6 +35,9 @@ pub enum Error {
     Chunk(String),
     Network(String),
     Io(String),
+    /// Fallo de autenticación con cuenta (credenciales, Steam Guard,
+    /// rate limit, captcha, token rechazado). El CLI sale con código 5.
+    Auth(String),
     Cancelled,
     /// Camino todavia no implementado en esta version (p. ej. sesion CM de
     /// Steam). Nunca se finge exito: el CLI sale con codigo 4.
@@ -45,6 +52,7 @@ impl fmt::Display for Error {
             Error::Chunk(m) => write!(f, "chunk: {m}"),
             Error::Network(m) => write!(f, "red: {m}"),
             Error::Io(m) => write!(f, "io: {m}"),
+            Error::Auth(m) => write!(f, "autenticación: {m}"),
             Error::Cancelled => write!(f, "cancelado"),
             Error::NotImplemented(m) => write!(f, "no implementado todavia: {m}"),
         }

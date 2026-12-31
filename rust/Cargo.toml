@@ -18,8 +18,9 @@ path = "src/main.rs"
 # (MIT / Apache-2.0 / BSD-3-Clause). Nada GPL-2.0-only. Auditoria completa
 # del arbol transitivo en README.md (cargo metadata).
 [features]
-# Capa CM de Steam (sesion anonima, PICS, depot keys, manifest request
-# codes, descubrimiento CDN) sobre aurelia-steam-vent/cdn
+# Capa CM de Steam (sesion unica anonima o con cuenta: PICS propio,
+# branch protegida, Workshop, depot keys, manifest request codes,
+# descubrimiento CDN) sobre aurelia-steam-vent/cdn
 # (GPL-3.0-or-later), detras del adaptador propio src/cm.rs. Default ON:
 # el binario que consume BlueStar resuelve depots sin manifest local.
 # --no-default-features deja el motor liviano (manifest+key del usuario).
@@ -35,6 +36,8 @@ cm = [
     "dep:bytes",
     "dep:base64",
     "dep:reqwest",
+    "dep:aurelia-steam-vent-proto",
+    "dep:keyvalues-parser",
 ]
 
 [dependencies]
@@ -51,6 +54,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ctrlc = "3"
 
+# Prompt sin eco en Unix (termios). MIT OR Apache-2.0; ya era dependencia
+# transitiva del árbol. En Windows se usa la API de consola directamente.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Solo feature cm: capa de sesion Steam. Versiones pineadas exactas y
 # auditadas (arbol completo sin GPL-2.0-only/AGPL; ver README).
 steam-vent = { package = "aurelia-steam-vent", version = "=0.9.0", optional = true }
@@ -63,6 +71,12 @@ futures-util = { version = "0.3", features = ["sink"], optional = true }
 bytes = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
 reqwest = { version = "0.13", features = ["rustls"], optional = true }
+# Tipos protobuf Steam (CheckAppBetaPassword, PICS private beta, request
+# code con branch_password_hash, PublishedFile.GetDetails, UGC details):
+# ya estaban en el arbol transitivo de aurelia; arista directa pineada, MIT.
+aurelia-steam-vent-proto = { version = "=0.7.0", optional = true }
+# Parser KeyValues de appinfo PICS (mismo que usa aurelia-cdn), MIT OR Apache-2.0.
+keyvalues-parser = { version = "=0.2.4", optional = true }
 
 [profile.release]
 opt-level = 3
@@ -70,6 +84,7 @@ lto = "thin"
 strip = "symbols"
 
 [dev-dependencies]
+sha1 = "0.11"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 ecb = "0.1"

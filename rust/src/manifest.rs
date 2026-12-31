@@ -16,7 +16,12 @@ pub const MAGIC_PAYLOAD_LEGACY: u32 = 0x1B81_B817;
 pub const MAGIC_METADATA: u32 = 0x1F48_12BE;
 pub const MAGIC_METADATA_LEGACY: u32 = 0x1F4D_B10B;
 pub const MAGIC_SIGNATURE: u32 = 0x1B81_B817;
-pub const MAGIC_END: u32 = 0xD64B_F064;
+/// Magic de fin real del contenedor v5 (literatura SteamKit/JavaSteam).
+pub const MAGIC_END: u32 = 0x32C4_15AB;
+/// Magic de fin que usaban fixtures viejos nuestros; se acepta por compat.
+pub const MAGIC_END_LEGACY: u32 = 0xD64B_F064;
+/// Magic del formato binario viejo Steam3 (manifest v4, sin protobuf).
+pub const MAGIC_V4: u32 = 0x1634_9781;
 
 /// Flags de archivo del manifest (bits observables del formato).
 pub mod flags {
@@ -25,8 +30,51 @@ pub mod flags {
     pub const SYMLINK: u32 = 512;
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Serde para `[u8; 20]` como hex (manifest instalado en JSON, delta).
+pub mod hex20 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &[u8; 20], ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(&super::hex(v))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[u8; 20], D::Error> {
+        let s = String::deserialize(de)?;
+        super::parse_hex20(&s).ok_or_else(|| serde::de::Error::custom("sha hex invalido"))
+    }
+}
+pub mod opt_hex20 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &Option<[u8; 20]>, ser: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => ser.serialize_some(&super::hex(b)),
+            None => ser.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<[u8; 20]>, D::Error> {
+        let s = Option::<String>::deserialize(de)?;
+        match s {
+            None => Ok(None),
+            Some(s) => super::parse_hex20(&s)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom("sha hex invalido")),
+        }
+    }
+}
+
+pub fn parse_hex20(s: &str) -> Option<[u8; 20]> {
+    let s = s.trim();
+    if s.len() != 40 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    for i in 0..20 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChunkData {
+    #[serde(with = "hex20")]
     pub sha: [u8; 20],
     pub crc: u32,
     pub offset: u64,
@@ -34,22 +82,71 @@ pub struct ChunkData {
     pub cb_compressed: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileMapping {
     pub filename: String,
     pub size: u64,
     pub flags: u32,
+    #[serde(default, with = "opt_hex20")]
+    pub sha_filename: Option<[u8; 20]>,
+    #[serde(default, with = "opt_hex20")]
     pub sha_content: Option<[u8; 20]>,
+    #[serde(default)]
     pub chunks: Vec<ChunkData>,
+    #[serde(default)]
     pub linktarget: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
     pub depot_id: u32,
     pub gid: u64,
+    #[serde(default)]
     pub filenames_encrypted: bool,
+    /// 4 = binario Steam3, 5 = contenedor protobuf. 0 en structs armados
+    /// a mano se interpreta como 5.
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    #[serde(default)]
+    pub creation_time: u32,
+    #[serde(default)]
+    pub cb_disk_original: u64,
+    #[serde(default)]
+    pub cb_disk_compressed: u64,
+    #[serde(default)]
+    pub unique_chunks: u32,
+    #[serde(default)]
+    pub crc_encrypted: u32,
+    #[serde(default)]
+    pub crc_clear: u32,
+    /// Secciones v5 desconocidas saltadas al parsear (forward-compat).
+    #[serde(default, skip_serializing)]
+    pub unknown_sections: usize,
+    #[serde(default)]
     pub files: Vec<FileMapping>,
+}
+
+fn default_format_version() -> u32 {
+    5
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            depot_id: 0,
+            gid: 0,
+            filenames_encrypted: false,
+            format_version: 5,
+            creation_time: 0,
+            cb_disk_original: 0,
+            cb_disk_compressed: 0,
+            unique_chunks: 0,
+            crc_encrypted: 0,
+            crc_clear: 0,
+            unknown_sections: 0,
+            files: Vec::new(),
+        }
+    }
 }
 
 impl Manifest {
@@ -174,9 +271,17 @@ fn parse_file(buf: &[u8]) -> Result<FileMapping, Error> {
             }
             (2, 0) => file.size = r.varint()?,
             (3, 0) => file.flags = r.varint()? as u32,
+            (4, 2) => {
+                let sha = r.bytes()?;
+                if sha.len() == 20 && sha.iter().any(|b| *b != 0) {
+                    let mut out = [0u8; 20];
+                    out.copy_from_slice(sha);
+                    file.sha_filename = Some(out);
+                }
+            }
             (5, 2) => {
                 let sha = r.bytes()?;
-                if sha.len() == 20 {
+                if sha.len() == 20 && sha.iter().any(|b| *b != 0) {
                     let mut out = [0u8; 20];
                     out.copy_from_slice(sha);
                     file.sha_content = Some(out);
@@ -211,7 +316,13 @@ fn parse_metadata(buf: &[u8], manifest: &mut Manifest) -> Result<(), Error> {
         match (field, wire) {
             (1, 0) => manifest.depot_id = r.varint()? as u32,
             (2, 0) => manifest.gid = r.varint()?,
+            (3, 0) => manifest.creation_time = r.varint()? as u32,
             (4, 0) => manifest.filenames_encrypted = r.varint()? != 0,
+            (5, 0) => manifest.cb_disk_original = r.varint()?,
+            (6, 0) => manifest.cb_disk_compressed = r.varint()?,
+            (7, 0) => manifest.unique_chunks = r.varint()? as u32,
+            (8, 0) => manifest.crc_encrypted = r.varint()? as u32,
+            (9, 0) => manifest.crc_clear = r.varint()? as u32,
             _ => r.skip(wire)?,
         }
     }
@@ -227,13 +338,12 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
         return Err(Error::Manifest("manifest demasiado corto".into()));
     }
     let first_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    if first_magic == MAGIC_V4 {
+        return parse_manifest_v4(data);
+    }
     if !matches!(
         first_magic,
-        MAGIC_PAYLOAD
-            | MAGIC_PAYLOAD_LEGACY
-            | MAGIC_METADATA
-            | MAGIC_METADATA_LEGACY
-            | MAGIC_SIGNATURE
+        MAGIC_PAYLOAD | MAGIC_PAYLOAD_LEGACY | MAGIC_METADATA | MAGIC_METADATA_LEGACY
     ) {
         // Payload pelado.
         parse_payload(data, &mut manifest)?;
@@ -248,7 +358,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
     let mut section_index = 0usize;
     while pos + 8 <= data.len() {
         let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        if magic == MAGIC_END {
+        if magic == MAGIC_END || magic == MAGIC_END_LEGACY {
             break;
         }
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
@@ -265,11 +375,10 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
             MAGIC_SIGNATURE if section_index > 0 => {}
             MAGIC_PAYLOAD_LEGACY => parse_payload(section, &mut manifest)?,
             MAGIC_METADATA | MAGIC_METADATA_LEGACY => parse_metadata(section, &mut manifest)?,
-            other => {
-                return Err(Error::Manifest(format!(
-                    "magic de seccion desconocido {other:#010x}"
-                )))
-            }
+            // Forward-compat: una seccion futura desconocida se salta por
+            // longitud en vez de romper el parseo (el payload sigue siendo
+            // obligatorio y no vacio, ver abajo).
+            _ => manifest.unknown_sections += 1,
         }
         pos = end;
         section_index += 1;
@@ -278,6 +387,200 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, Error> {
         return Err(Error::Manifest("manifest sin archivos".into()));
     }
     Ok(manifest)
+}
+
+// ---- manifest v4: binario Steam3 (magic 0x16349781, version 4) ----
+// Layout observable documentado (SteamKit Steam3Manifest): header de
+// 68 bytes LE y mappings hasta consumir file_mapping_size bytes. Solo
+// hace falta para -manifestfile locales viejos / depotcache historico;
+// el CDN sirve v5 cuando se pide /5/.
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|e| *e <= self.buf.len())
+            .ok_or_else(|| Error::Manifest(format!("v4 truncado en offset {}", self.pos)))?;
+        let out = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn cstr(&mut self) -> Result<String, Error> {
+        const MAX_FILENAME: usize = 32 * 1024;
+        let rest = &self.buf[self.pos..];
+        let nul = rest
+            .iter()
+            .take(MAX_FILENAME + 1)
+            .position(|b| *b == 0)
+            .ok_or_else(|| Error::Manifest("v4 filename sin NUL o demasiado largo".into()))?;
+        let raw = self.take(nul + 1)?;
+        String::from_utf8(raw[..nul].to_vec())
+            .map_err(|_| Error::Manifest("v4 filename no es UTF-8".into()))
+    }
+    fn sha20(&mut self) -> Result<Option<[u8; 20]>, Error> {
+        let raw = self.take(20)?;
+        if raw.iter().all(|b| *b == 0) {
+            return Ok(None);
+        }
+        let mut out = [0u8; 20];
+        out.copy_from_slice(raw);
+        Ok(Some(out))
+    }
+}
+
+pub fn parse_manifest_v4(data: &[u8]) -> Result<Manifest, Error> {
+    let mut r = BinReader { buf: data, pos: 0 };
+    let magic = r.u32()?;
+    if magic != MAGIC_V4 {
+        return Err(Error::Manifest(format!("magic v4 invalido {magic:#010x}")));
+    }
+    let version = r.u32()?;
+    if version != 4 {
+        return Err(Error::Manifest(format!(
+            "version de manifest binario no soportada: {version} (solo 4)"
+        )));
+    }
+    let mut manifest = Manifest {
+        format_version: 4,
+        ..Default::default()
+    };
+    manifest.depot_id = r.u32()?;
+    manifest.gid = r.u64()?;
+    manifest.creation_time = r.u32()?;
+    manifest.filenames_encrypted = r.u32()? != 0;
+    manifest.cb_disk_original = r.u64()?;
+    manifest.cb_disk_compressed = r.u64()?;
+    manifest.unique_chunks = r.u32()?; // chunk_count del header
+    let file_entry_count = r.u32()? as usize;
+    let file_mapping_size = r.u32()? as usize;
+    manifest.crc_encrypted = r.u32()?;
+    manifest.crc_clear = r.u32()?;
+    let _flags = r.u32()?;
+    // Header = 68 bytes; la zona de mappings debe caber en el buffer.
+    let mappings_start = r.pos;
+    let mappings_end = mappings_start
+        .checked_add(file_mapping_size)
+        .filter(|e| *e <= data.len())
+        .ok_or_else(|| Error::Manifest("v4 file_mapping_size fuera de rango".into()))?;
+    while r.pos < mappings_end {
+        let filename = r.cstr()?;
+        let size = r.u64()?;
+        let flags = r.u32()?;
+        let sha_content = r.sha20()?;
+        let sha_filename = r.sha20()?;
+        let num_chunks = r.u32()? as usize;
+        // Cada chunk ocupa 40 bytes: tope derivado del resto de la zona.
+        if num_chunks > mappings_end.saturating_sub(r.pos) / 40 {
+            return Err(Error::Manifest(format!(
+                "v4 num_chunks {num_chunks} no cabe en la zona de mappings"
+            )));
+        }
+        let mut chunks = Vec::with_capacity(num_chunks);
+        for _ in 0..num_chunks {
+            let sha_raw = r.take(20)?;
+            let mut sha = [0u8; 20];
+            sha.copy_from_slice(sha_raw);
+            let crc = r.u32()?;
+            let offset = r.u64()?;
+            let cb_original = r.u32()?;
+            let cb_compressed = r.u32()?;
+            chunks.push(ChunkData {
+                sha,
+                crc,
+                offset,
+                cb_original,
+                cb_compressed,
+            });
+        }
+        if r.pos > mappings_end {
+            return Err(Error::Manifest(
+                "v4 mapping se pasa de file_mapping_size".into(),
+            ));
+        }
+        manifest.files.push(FileMapping {
+            filename,
+            size,
+            flags,
+            sha_filename,
+            sha_content,
+            chunks,
+            // v4 no trae linktarget: un symlink lleva el target como
+            // contenido (chunk); el motor lo resuelve al descargar.
+            linktarget: None,
+        });
+    }
+    if r.pos != mappings_end {
+        return Err(Error::Manifest(
+            "v4 mappings no consumen exactamente file_mapping_size".into(),
+        ));
+    }
+    if file_entry_count != 0 && manifest.files.len() != file_entry_count {
+        return Err(Error::Manifest(format!(
+            "v4 file_entry_count {file_entry_count} != mappings {}",
+            manifest.files.len()
+        )));
+    }
+    if manifest.files.is_empty() {
+        return Err(Error::Manifest("manifest v4 sin archivos".into()));
+    }
+    Ok(manifest)
+}
+
+/// Desenvuelve el zip de una entrada en el que el CDN sirve el manifest
+/// (stored o deflate). Sin zip, devuelve los bytes tal cual.
+pub fn unwrap_manifest_container(data: &[u8]) -> Result<Vec<u8>, Error> {
+    const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+    if !data.starts_with(b"PK\x03\x04") {
+        return Ok(data.to_vec());
+    }
+    if data.len() < 30 {
+        return Err(Error::Manifest("zip de manifest truncado".into()));
+    }
+    let method = u16::from_le_bytes(data[8..10].try_into().unwrap());
+    let comp_size = u32::from_le_bytes(data[18..22].try_into().unwrap()) as usize;
+    let name_len = u16::from_le_bytes(data[26..28].try_into().unwrap()) as usize;
+    let extra_len = u16::from_le_bytes(data[28..30].try_into().unwrap()) as usize;
+    let start = 30 + name_len + extra_len;
+    if start > data.len() {
+        return Err(Error::Manifest("zip de manifest fuera de rango".into()));
+    }
+    let body = if comp_size > 0 && start + comp_size <= data.len() {
+        &data[start..start + comp_size]
+    } else {
+        &data[start..]
+    };
+    use std::io::Read;
+    match method {
+        0 => Ok(body.to_vec()),
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(body);
+            let mut out = Vec::new();
+            decoder
+                .by_ref()
+                .take(MAX_MANIFEST_BYTES as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| Error::Manifest(format!("deflate de manifest: {e}")))?;
+            if out.len() > MAX_MANIFEST_BYTES {
+                return Err(Error::Manifest("manifest supera el tope".into()));
+            }
+            Ok(out)
+        }
+        other => Err(Error::Manifest(format!(
+            "metodo zip no soportado en manifest: {other}"
+        ))),
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {

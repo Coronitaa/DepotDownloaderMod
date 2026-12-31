@@ -73,7 +73,7 @@ fn build_manifest(depot_id: u32, gid: u64, chunks: &[FixtureChunk]) -> Vec<u8> {
     section(0x71F6_17D0, &payload, &mut out); // magic real de payload
     section(0x1F48_12BE, &metadata, &mut out);
     section(0x1B81_B817, &[0x0a, 0x04, 1, 2, 3, 4], &mut out); // firma
-    out.extend_from_slice(&0xD64B_F064u32.to_le_bytes());
+    out.extend_from_slice(&0x32C4_15ABu32.to_le_bytes()); // magic de fin real
     out.extend_from_slice(&0u32.to_le_bytes());
     out
 }
@@ -187,6 +187,7 @@ fn download_cancel_resume() {
         cdn_auth_token: None,
         cdn_base: cdn.clone(),
         validate: false,
+        ..Default::default()
     };
     let err = download(&request, &cancel, &|_| {}).unwrap_err();
     assert!(

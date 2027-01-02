@@ -14,7 +14,8 @@
 //!   vivo), asi que el id se trata como manifest gid del depot de
 //!   workshop, como hacia el clasico.
 //! - Colecciones (`children`) no se expanden: error claro, nunca exito
-//!   falso.
+//!   falso. La coleccion manda sobre `file_url`/`hcontent_file`: en una
+//!   coleccion esos campos pueden ser la preview, no contenido propio.
 //! - Rechazos por licencia en sesion anonima salen con los substrings
 //!   que BlueStar ya clasifica como "se necesita cuenta dueña":
 //!   `AccessDenied`, `No valid depot key`, `No manifest request code`
@@ -141,6 +142,17 @@ pub fn plan_from_details(
             "no se pudo determinar la app del item de Workshop {id}: pasa -app <id>"
         ))
     })?;
+    // Coleccion primero: su file_url/hcontent_file puede ser la imagen
+    // de preview, no un archivo del item. Bajarla como legacy seria un
+    // exito falso con el archivo equivocado.
+    if details.num_children > 0 {
+        return Err(Error::Config(format!(
+            "el item de Workshop {id} es una coleccion ({} items hijos): las \
+             colecciones no se expanden; descarga cada item por separado con \
+             su -pubfile",
+            details.num_children
+        )));
+    }
     if let Some(url) = details
         .file_url
         .as_deref()
@@ -159,14 +171,6 @@ pub fn plan_from_details(
             app_id,
             gid: details.hcontent_file,
         });
-    }
-    if details.num_children > 0 {
-        return Err(Error::Config(format!(
-            "el item de Workshop {id} es una coleccion ({} items hijos) y no trae \
-             contenido propio: las colecciones no se expanden; descarga cada item \
-             por separado con su -pubfile",
-            details.num_children
-        )));
     }
     Err(Error::Config(format!(
         "Unable to locate manifest ID for published file {id}: el item no trae \
@@ -309,113 +313,6 @@ pub fn is_license_denial(detail: &str) -> bool {
     detail.contains("AccessDenied")
         || detail.contains("InsufficientPrivilege")
         || detail.contains("failed to get manifest request code")
-}
-
-/// Extrae `depots/workshopdepot` del buffer PICS (VDF de texto). El parser
-/// de aurelia-cdn descarta esa clave, asi que se escanea el buffer crudo
-/// con un tokenizer acotado: solo cuenta si la clave cuelga de `depots`.
-pub fn parse_workshop_depot(vdf: &[u8]) -> Option<u32> {
-    #[derive(PartialEq)]
-    enum Tok {
-        Str(String),
-        Open,
-        Close,
-    }
-    let text = String::from_utf8_lossy(vdf);
-    let bytes = text.as_bytes();
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                toks.push(Tok::Open);
-                i += 1;
-            }
-            b'}' => {
-                toks.push(Tok::Close);
-                i += 1;
-            }
-            b'"' => {
-                let mut s = String::new();
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                    }
-                    // Bytes sueltos de UTF-8: se acumulan tal cual.
-                    let ch_len = utf8_len(bytes[i]);
-                    let end = (i + ch_len).min(bytes.len());
-                    s.push_str(&text[i..end]);
-                    i = end;
-                }
-                i += 1; // comilla de cierre (o fin)
-                toks.push(Tok::Str(s));
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            c if c.is_ascii_whitespace() => i += 1,
-            _ => {
-                let start = i;
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && bytes[i] != b'{'
-                    && bytes[i] != b'}'
-                {
-                    i += 1;
-                }
-                toks.push(Tok::Str(text[start..i].to_string()));
-            }
-        }
-    }
-    // Recorrido con pila de claves: un Str seguido de Open abre objeto;
-    // un Str seguido de Str es clave/valor.
-    let mut stack: Vec<String> = Vec::new();
-    let mut j = 0usize;
-    while j < toks.len() {
-        match &toks[j] {
-            Tok::Str(key) => match toks.get(j + 1) {
-                Some(Tok::Open) => {
-                    stack.push(key.clone());
-                    j += 2;
-                }
-                Some(Tok::Str(value)) => {
-                    if key == "workshopdepot" && stack.last().map(|s| s.as_str()) == Some("depots")
-                    {
-                        if let Ok(id) = value.trim().parse::<u32>() {
-                            if id != 0 {
-                                return Some(id);
-                            }
-                        }
-                    }
-                    j += 2;
-                }
-                _ => j += 1,
-            },
-            Tok::Close => {
-                stack.pop();
-                j += 1;
-            }
-            Tok::Open => j += 1,
-        }
-    }
-    None
-}
-
-fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else if first >> 3 == 0b11110 {
-        4
-    } else {
-        1
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -642,11 +539,16 @@ mod tests {
         d.result = 15;
         let e = plan_from_details(&d, Some(440)).unwrap_err().to_string();
         assert!(e.contains("AccessDenied"), "{e}");
-        // Coleccion sin contenido propio.
+        // Coleccion: manda sobre file_url y hcontent_file (pueden ser
+        // la preview), no se baja como legacy ni como depot.
         let mut d = details();
+        d.num_children = 12;
+        assert!(d.file_url.is_some() && d.hcontent_file > 0);
+        let e = plan_from_details(&d, Some(440)).unwrap_err().to_string();
+        assert!(e.contains("coleccion"), "{e}");
+        // Coleccion sin contenido propio: mismo error.
         d.file_url = None;
         d.hcontent_file = 0;
-        d.num_children = 12;
         let e = plan_from_details(&d, Some(440)).unwrap_err().to_string();
         assert!(e.contains("coleccion"), "{e}");
         // Sin nada descargable.
@@ -708,34 +610,6 @@ mod tests {
             "Remote returned an error code: AccessDenied"
         ));
         assert!(!is_license_denial("depot key: timeout"));
-    }
-
-    #[test]
-    fn parse_workshopdepot_vdf() {
-        let vdf = br#"
-"440"
-{
-    "common" { "name" "Team Fortress 2" }
-    "depots"
-    {
-        "441" { "manifests" { "public" { "gid" "111" } } }
-        "workshopdepot" "123456"
-        "branches" { "public" { "buildid" "1" } }
-    }
-}
-"#;
-        assert_eq!(parse_workshop_depot(vdf), Some(123456));
-        // Sin la clave: None (fallback al app_id).
-        let vdf = br#""440" { "depots" { "441" { } } }"#;
-        assert_eq!(parse_workshop_depot(vdf), None);
-        // workshopdepot fuera de depots no cuenta.
-        let vdf = br#""440" { "common" { "workshopdepot" "999" } "depots" { } }"#;
-        assert_eq!(parse_workshop_depot(vdf), None);
-        // Cero = sin depot de workshop declarado.
-        let vdf = br#""440" { "depots" { "workshopdepot" "0" } }"#;
-        assert_eq!(parse_workshop_depot(vdf), None);
-        assert_eq!(parse_workshop_depot(b""), None);
-        assert_eq!(parse_workshop_depot(b"basura sin llaves"), None);
     }
 
     #[test]

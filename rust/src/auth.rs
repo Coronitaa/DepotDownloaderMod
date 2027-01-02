@@ -269,6 +269,145 @@ impl SessionStore {
         })?;
         Ok(())
     }
+
+    /// Estado local de una cuenta (sin red, sin valores secretos):
+    /// solo presencia de refresh token / guard_data y steam_id.
+    pub fn status(&self, account: &str) -> Result<Option<AccountStatus>, Error> {
+        Ok(self
+            .load_file()?
+            .accounts
+            .get(account)
+            .map(|s| AccountStatus::from_session(account, s)))
+    }
+
+    /// Estado local de todas las cuentas guardadas, ordenadas por nombre.
+    pub fn statuses(&self) -> Result<Vec<AccountStatus>, Error> {
+        Ok(self
+            .load_file()?
+            .accounts
+            .iter()
+            .map(|(account, s)| AccountStatus::from_session(account, s))
+            .collect())
+    }
+
+    /// Logout local de una cuenta: elimina su entrada completa (refresh
+    /// token, guard_data, machine id y steam_id) reescribiendo el
+    /// almacén atómicamente (0600 en Unix). Si no quedan cuentas, el
+    /// archivo se sobrescribe con ceros, se sincroniza y se borra.
+    /// Es borrado lógico: en SSD/FS con journaling no garantiza wipe
+    /// físico de los bloques viejos. Idempotente: cuenta ausente no es
+    /// error. No revoca nada del lado de Steam (esta vía no lo ofrece).
+    pub fn logout(&self, account: &str) -> Result<LogoutOutcome, Error> {
+        let mut file = self.load_file()?;
+        let Some(removed) = file.accounts.remove(account) else {
+            return Ok(LogoutOutcome::default());
+        };
+        let outcome = LogoutOutcome {
+            existed: true,
+            had_refresh_token: removed.refresh_token.is_some(),
+            had_guard_data: removed.guard_data.is_some(),
+            accounts_removed: 1,
+            file_removed: file.accounts.is_empty(),
+        };
+        self.persist_after_logout(&file)?;
+        Ok(outcome)
+    }
+
+    /// Logout local de todas las cuentas guardadas. Mismas garantías y
+    /// límites que `logout`.
+    pub fn logout_all(&self) -> Result<LogoutOutcome, Error> {
+        let file = self.load_file()?;
+        if file.accounts.is_empty() {
+            return Ok(LogoutOutcome::default());
+        }
+        let outcome = LogoutOutcome {
+            existed: true,
+            had_refresh_token: file.accounts.values().any(|s| s.refresh_token.is_some()),
+            had_guard_data: file.accounts.values().any(|s| s.guard_data.is_some()),
+            accounts_removed: file.accounts.len(),
+            file_removed: true,
+        };
+        self.persist_after_logout(&SessionFile {
+            version: file.version,
+            accounts: BTreeMap::new(),
+        })?;
+        Ok(outcome)
+    }
+
+    fn persist_after_logout(&self, file: &SessionFile) -> Result<(), Error> {
+        if file.accounts.is_empty() {
+            // Sin cuentas: sobrescribir con ceros + fsync + unlink, en
+            // vez de dejar un JSON vacío con la ruta de siempre.
+            match std::fs::metadata(&self.path) {
+                Ok(meta) => {
+                    let len = meta.len() as usize;
+                    let wipe = || -> std::io::Result<()> {
+                        let mut f = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+                        f.write_all(&vec![0u8; len])?;
+                        f.sync_all()
+                    };
+                    if let Err(e) = wipe() {
+                        return Err(Error::Io(format!(
+                            "sobrescribir almacén de sesión {} antes de borrarlo: {e}",
+                            self.path.display()
+                        )));
+                    }
+                    std::fs::remove_file(&self.path).map_err(|e| {
+                        Error::Io(format!(
+                            "borrar almacén de sesión {}: {e}",
+                            self.path.display()
+                        ))
+                    })?;
+                    #[cfg(unix)]
+                    if let Some(parent) = self.path.parent() {
+                        if let Ok(dir) = std::fs::File::open(parent) {
+                            let _ = dir.sync_all();
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(Error::Io(format!(
+                    "leer almacén de sesión {}: {e}",
+                    self.path.display()
+                ))),
+            }
+        } else {
+            self.save_file(file)
+        }
+    }
+}
+
+/// Estado local de una cuenta para `-auth-status`: presencia de
+/// secretos, nunca sus valores. No valida contra Steam (sin red): un
+/// refresh token presente puede estar expirado o revocado.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub account: String,
+    pub has_refresh_token: bool,
+    pub has_guard_data: bool,
+    pub steam_id: Option<u64>,
+}
+
+impl AccountStatus {
+    fn from_session(account: &str, session: &AccountSession) -> Self {
+        AccountStatus {
+            account: account.to_string(),
+            has_refresh_token: session.refresh_token.is_some(),
+            has_guard_data: session.guard_data.is_some(),
+            steam_id: session.steam_id,
+        }
+    }
+}
+
+/// Resultado de un logout local. Sin valores secretos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogoutOutcome {
+    pub existed: bool,
+    pub had_refresh_token: bool,
+    pub had_guard_data: bool,
+    pub accounts_removed: usize,
+    pub file_removed: bool,
 }
 
 pub fn default_session_path() -> PathBuf {
@@ -391,6 +530,47 @@ pub fn password_file_present() -> bool {
         .unwrap_or(false)
 }
 
+/// Lee un secreto de un archivo indicado por entorno (`label` es el
+/// nombre de la variable, p. ej. `DDM_PASSWORD_FILE`): avisa si en Unix
+/// no es 0600, recorta solo el salto de línea final y nunca loguea el
+/// contenido. `auth_error` elige exit 5 (cuenta) o 2 (configuración).
+pub(crate) fn read_secret_file(
+    path: &str,
+    label: &str,
+    auth_error: bool,
+) -> Result<String, Error> {
+    let err = |m: String| {
+        if auth_error {
+            Error::Auth(m)
+        } else {
+            Error::Config(m)
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "aviso: {label} ({path}) tiene permisos {mode:03o}; \
+                     se recomienda 0600 porque contiene un secreto"
+                );
+            }
+        }
+    }
+    let mut text =
+        std::fs::read_to_string(path).map_err(|e| err(format!("leer {label} ({path}): {e}")))?;
+    // Solo se recorta el salto de línea final del archivo.
+    while text.ends_with('\n') || text.ends_with('\r') {
+        text.pop();
+    }
+    if text.is_empty() {
+        return Err(err(format!("{label} está vacío")));
+    }
+    Ok(text)
+}
+
 /// Lee la contraseña de `DDM_PASSWORD` o `DDM_PASSWORD_FILE`.
 /// `Ok(None)` = ninguna de las dos fuentes está definida.
 pub fn password_from_env_or_file() -> Result<Option<Password>, Error> {
@@ -401,29 +581,11 @@ pub fn password_from_env_or_file() -> Result<Option<Password>, Error> {
     }
     if let Ok(path) = std::env::var("DDM_PASSWORD_FILE") {
         if !path.trim().is_empty() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode & 0o077 != 0 {
-                        eprintln!(
-                            "aviso: DDM_PASSWORD_FILE ({path}) tiene permisos {mode:03o}; \
-                             se recomienda 0600 porque contiene la contraseña"
-                        );
-                    }
-                }
-            }
-            let mut text = std::fs::read_to_string(&path)
-                .map_err(|e| Error::Auth(format!("leer DDM_PASSWORD_FILE ({path}): {e}")))?;
-            // Solo se recorta el salto de línea final del archivo.
-            while text.ends_with('\n') || text.ends_with('\r') {
-                text.pop();
-            }
-            if text.is_empty() {
-                return Err(Error::Auth("DDM_PASSWORD_FILE está vacío".into()));
-            }
-            return Ok(Some(Password::new(text)));
+            return Ok(Some(Password::new(read_secret_file(
+                &path,
+                "DDM_PASSWORD_FILE",
+                true,
+            )?)));
         }
     }
     Ok(None)
@@ -462,6 +624,15 @@ pub fn prompt_password(account: &str) -> Result<Password, Error> {
         return Err(Error::Auth("contraseña vacía; login cancelado".into()));
     }
     Ok(Password::new(line))
+}
+
+/// Prompt genérico sin eco en la terminal de control (`/dev/tty` +
+/// termios en Unix, `CONIN$` + `SetConsoleMode` en Windows). Lo reusan
+/// la contraseña de cuenta, el código Guard y la password de branch:
+/// un solo mecanismo, nunca stdin ni argv.
+#[cfg_attr(not(feature = "cm"), allow(dead_code))]
+pub(crate) fn prompt_secret(prompt: &str) -> Result<String, Error> {
+    read_line_no_echo(prompt)
 }
 
 /// Prompt de código Guard en la terminal de control. Vacío = abortar.
@@ -1063,6 +1234,51 @@ mod tests {
             decide_guard(&[email], false, 3),
             GuardDecision::TooManyAttempts
         );
+    }
+
+    #[test]
+    fn status_y_logout_borran_refresh_y_guard() {
+        let (store, dir) = temp_store("logout");
+        // Idempotente sin archivo ni cuenta.
+        assert_eq!(store.logout("cuenta").unwrap(), LogoutOutcome::default());
+        assert!(store.status("cuenta").unwrap().is_none());
+        assert!(store.statuses().unwrap().is_empty());
+
+        store.ensure_machine_id("cuenta").unwrap();
+        store
+            .set_guard_data("cuenta", "guard-secreto".into())
+            .unwrap();
+        store
+            .set_refresh_token("cuenta", Some("token-secreto".into()), Some(12345))
+            .unwrap();
+        store.set_guard_data("otra", "guard-otra".into()).unwrap();
+
+        let status = store.status("cuenta").unwrap().unwrap();
+        assert_eq!(status.account, "cuenta");
+        assert!(status.has_refresh_token && status.has_guard_data);
+        assert_eq!(status.steam_id, Some(12345));
+        assert_eq!(store.statuses().unwrap().len(), 2);
+
+        // Logout de una cuenta no toca la otra ni deja sus secretos.
+        let outcome = store.logout("cuenta").unwrap();
+        assert!(outcome.existed && outcome.had_refresh_token && outcome.had_guard_data);
+        assert_eq!(outcome.accounts_removed, 1);
+        assert!(!outcome.file_removed);
+        assert!(store.get("cuenta").unwrap().is_none());
+        assert_eq!(
+            store.guard_data("otra").unwrap().as_deref(),
+            Some("guard-otra")
+        );
+        let raw = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("token-secreto") && !raw.contains("guard-secreto"));
+
+        // Logout total: se va el archivo entero.
+        let outcome = store.logout_all().unwrap();
+        assert_eq!(outcome.accounts_removed, 1);
+        assert!(outcome.file_removed && outcome.had_guard_data);
+        assert!(!store.path().exists());
+        assert_eq!(store.logout_all().unwrap(), LogoutOutcome::default());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

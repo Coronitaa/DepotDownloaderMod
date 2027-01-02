@@ -15,8 +15,10 @@
 //! product info conservando el KV crudo y el access token, de donde
 //! tambien sale `workshopdepot` y `encryptedmanifests`) y las llamadas
 //! van por `Connection::job`/`service_method` genericos. La password de
-//! branch llega solo por entorno `DDM_BRANCH_PASSWORD` o prompt TTY sin
-//! eco, nunca por argv, y ni password ni hash se loguean. Lo mismo para
+//! branch llega solo por entorno `DDM_BRANCH_PASSWORD`, archivo
+//! `DDM_BRANCH_PASSWORD_FILE` o prompt sin eco en la terminal de control
+//! (`/dev/tty` o `CONIN$`, el mismo mecanismo que la contraseña de
+//! cuenta), nunca por argv, y ni password ni hash se loguean. Lo mismo para
 //! la contrasena de cuenta (`DDM_PASSWORD`/`DDM_PASSWORD_FILE`/prompt).
 //!
 //! Hallazgos del spike en vivo (2026-12-30) que este adaptador incorpora:
@@ -32,8 +34,8 @@
 
 use crate::auth::{
     choose_auth_plan, env_password_present, password_file_present, password_from_env_or_file,
-    prompt_password, tty_available, AuthPlan, Password, SessionGuardStore, SessionStore,
-    SteamGuardHandler,
+    prompt_password, prompt_secret, read_secret_file, tty_available, AuthPlan, Password,
+    SessionGuardStore, SessionStore, SteamGuardHandler,
 };
 use crate::engine::CancelToken;
 use crate::manifest::{parse_manifest, Manifest};
@@ -188,6 +190,23 @@ impl BranchPassword {
             .ok()
             .and_then(Self::new)
     }
+    /// Entorno o archivo `DDM_BRANCH_PASSWORD_FILE` (avisa si en Unix no
+    /// es 0600; nunca loguea el contenido). Archivo definido pero
+    /// ilegible/vacio es error de configuracion, no silencio: seguir
+    /// sin password daria un exit 4 enganoso.
+    pub fn from_env_or_file() -> Result<Option<Self>, Error> {
+        if let Some(p) = Self::from_env() {
+            return Ok(Some(p));
+        }
+        match std::env::var("DDM_BRANCH_PASSWORD_FILE") {
+            Ok(path) if !path.trim().is_empty() => Ok(Self::new(read_secret_file(
+                &path,
+                "DDM_BRANCH_PASSWORD_FILE",
+                false,
+            )?)),
+            _ => Ok(None),
+        }
+    }
     fn expose(&self) -> &str {
         &self.0
     }
@@ -210,44 +229,14 @@ impl Drop for BranchPassword {
     }
 }
 
-/// Prompt por TTY sin eco (Unix: `/dev/tty` + `stty -echo`). En
-/// plataformas sin TTY utilizable devuelve `None`: queda el entorno.
-#[cfg(unix)]
+/// Prompt sin eco en la terminal de control, reutilizando el mecanismo
+/// de la contraseña de cuenta (`auth::prompt_secret`): termios sobre
+/// `/dev/tty` en Unix y `SetConsoleMode` sobre `CONIN$` en Windows.
+/// Sin terminal o con entrada vacia devuelve `None`: quedan el entorno
+/// y el archivo. La rama Windows no esta verificada en Windows real.
 pub fn prompt_branch_password(branch: &str) -> Option<BranchPassword> {
-    use std::io::{BufRead, Write};
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok()?;
-    let mut tty_write = tty.try_clone().ok()?;
-    let _ = write!(tty_write, "Password de la branch '{branch}': ");
-    let _ = tty_write.flush();
-    let set_echo = |echo: bool| {
-        if let Ok(stdin) = tty.try_clone() {
-            let _ = std::process::Command::new("stty")
-                .arg(if echo { "echo" } else { "-echo" })
-                .stdin(stdin)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    };
-    set_echo(false);
-    let mut line = String::new();
-    let read = std::io::BufReader::new(&tty).read_line(&mut line);
-    set_echo(true);
-    let _ = writeln!(tty_write);
-    read.ok()?;
-    while line.ends_with('\n') || line.ends_with('\r') {
-        line.pop();
-    }
+    let line = prompt_secret(&format!("Password de la branch '{branch}': ")).ok()?;
     BranchPassword::new(line)
-}
-
-#[cfg(not(unix))]
-pub fn prompt_branch_password(_branch: &str) -> Option<BranchPassword> {
-    None
 }
 
 /// Branch desbloqueada: el hash de 32 bytes es la clave que descifra el
@@ -1233,6 +1222,13 @@ enum PreparedAuth {
 }
 
 impl PreparedAuth {
+    fn via(&self) -> &'static str {
+        match self {
+            PreparedAuth::Anonymous => "anonymous",
+            PreparedAuth::Token { .. } => "refresh_token",
+            PreparedAuth::Password { .. } => "password",
+        }
+    }
     fn account(&self) -> Option<String> {
         match self {
             PreparedAuth::Anonymous => None,
@@ -1439,6 +1435,8 @@ async fn login_prepared(
 struct Session {
     connection: Arc<Connection>,
     account: Option<String>,
+    steam_id: Option<u64>,
+    via: &'static str,
 }
 
 impl Session {
@@ -1451,9 +1449,13 @@ async fn connect_session(
     prepared: &PreparedAuth,
     cancel: &CancelToken,
 ) -> Result<Session, AttemptError> {
+    let connection = login_prepared(prepared, cancel).await?;
+    let steam_id = connection.steam_id().steam64();
     Ok(Session {
-        connection: login_prepared(prepared, cancel).await?,
+        connection,
         account: prepared.account(),
+        steam_id: (steam_id != 0).then_some(steam_id),
+        via: prepared.via(),
     })
 }
 
@@ -1525,13 +1527,14 @@ async fn unlock_branch(
         Some(p) => p,
         None if allow_prompt => prompt_branch_password(branch).ok_or_else(|| {
             Error::NotImplemented(format!(
-                "branch '{branch}' protegido con password: pasa DDM_BRANCH_PASSWORD"
+                "branch '{branch}' protegido con password: pasa DDM_BRANCH_PASSWORD \
+                 o DDM_BRANCH_PASSWORD_FILE"
             ))
         })?,
         None => {
             return Err(Error::NotImplemented(format!(
-                "branch '{branch}' protegido con password: pasa DDM_BRANCH_PASSWORD \
-                 o corre con TTY para el prompt"
+                "branch '{branch}' protegido con password: pasa DDM_BRANCH_PASSWORD, \
+                 DDM_BRANCH_PASSWORD_FILE o corre con terminal para el prompt sin eco"
             )))
         }
     };
@@ -1874,7 +1877,8 @@ async fn resolve_depot_async(
     if info.encrypted {
         let branch_unlocked = unlocked.as_ref().ok_or_else(|| {
             Error::NotImplemented(format!(
-                "branch '{branch}' protegido con password: pasa DDM_BRANCH_PASSWORD"
+                "branch '{branch}' protegido con password: pasa DDM_BRANCH_PASSWORD \
+                 o DDM_BRANCH_PASSWORD_FILE"
             ))
         })?;
         if info.gid.is_none() {
@@ -2055,13 +2059,22 @@ async fn resolve_workshop_depot(
 ) -> Result<WorkshopResolution, Error> {
     let depot_id = match depot_override {
         Some(id) => id,
-        // PICS propio compartido; si falla o la app no declara
-        // workshopdepot, default del clasico: el app_id como depot.
-        None => pics_app(&session.connection, app_id)
-            .await
-            .ok()
-            .and_then(|(app, _access_token)| app.workshop_depot)
-            .unwrap_or(app_id),
+        // PICS propio compartido. Si la app no declara workshopdepot,
+        // default del clasico: el app_id como depot. Si PICS falla, no
+        // se traga en silencio: se avisa con el error y se cae al mismo
+        // default (con key provista puede alcanzar); si el fallo es la
+        // cancelacion, se propaga como cancelado.
+        None => match pics_app(&session.connection, app_id).await {
+            Ok((app, _access_token)) => app.workshop_depot.unwrap_or(app_id),
+            Err(e) => {
+                check_cancel(cancel)?;
+                eprintln!(
+                    "aviso: PICS de la app {app_id} fallo ({e}); se usa el app_id \
+                     como depot de workshop"
+                );
+                app_id
+            }
+        },
     };
     let provided_key = provided_key
         .or_else(|| crate::workshop::pick_provided_key(provided_keys, depot_id, app_id));
@@ -2305,8 +2318,9 @@ pub fn resolve_anonymous_with_password(
     )
 }
 
-/// Compatibilidad: resolucion anonima, password de branch solo del
-/// entorno `DDM_BRANCH_PASSWORD` (sin prompt): camino sidecar.
+/// Compatibilidad: resolucion anonima, password de branch del entorno
+/// `DDM_BRANCH_PASSWORD` o del archivo `DDM_BRANCH_PASSWORD_FILE` (sin
+/// prompt): camino sidecar.
 pub fn resolve_anonymous(
     app_id: u32,
     depot_id: Option<u32>,
@@ -2320,7 +2334,7 @@ pub fn resolve_anonymous(
         branch,
         manifest_id,
         cancel,
-        BranchPassword::from_env(),
+        BranchPassword::from_env_or_file()?,
         false,
     )
 }
@@ -2379,6 +2393,56 @@ pub fn resolve_workshop_anonymous(
         &AuthOptions::default(),
         cancel,
     )
+}
+
+/// Resultado de un login-solo verificado contra Steam. Sin secretos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginOutcome {
+    pub account: String,
+    pub steam_id: Option<u64>,
+    /// `refresh_token` (sesión guardada) o `password` (login nuevo).
+    pub via: &'static str,
+    /// El refresh token quedó persistido en el almacén de sesión.
+    pub token_saved: bool,
+}
+
+/// Login-solo: establece la sesión con cuenta por la misma costura que
+/// las descargas (refresh token guardado, o contraseña por
+/// entorno/archivo/prompt + Guard; en sidecar sin prompt) y la cierra
+/// sin descargar nada. Fuerza `remember_password`: el sentido del modo
+/// es dejar la sesión guardada para las corridas siguientes; si el
+/// token no se pudo persistir es error, no éxito a medias.
+pub fn login_only(auth: &AuthOptions, cancel: &CancelToken) -> Result<LoginOutcome, Error> {
+    let account = auth
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| Error::Config("login-solo requiere -username <cuenta>".into()))?
+        .to_string();
+    let auth = AuthOptions {
+        username: Some(account.clone()),
+        remember_password: true,
+        ..auth.clone()
+    };
+    let (steam_id, via) = run_with_session(&auth, cancel, move |session| async move {
+        Ok((session.steam_id, session.via))
+    })?;
+    let token_saved = SessionStore::from_env_or_default()
+        .refresh_token(&account)?
+        .is_some();
+    if !token_saved {
+        return Err(Error::Io(format!(
+            "login de {account} ok pero el refresh token no quedo guardado en el \\
+             almacen de sesion; revisa permisos de DDM_SESSION_FILE"
+        )));
+    }
+    Ok(LoginOutcome {
+        account,
+        steam_id,
+        via,
+        token_saved,
+    })
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! 3 cancelado, 4 camino no implementado todavia (nunca exito falso),
 //! 5 fallo de autenticacion con cuenta (credenciales/Guard/rate limit).
 
-use depotdownloader_mod::cli::{parse_args, HELP};
+use depotdownloader_mod::cli::{parse_args, validate_auth_mode, AuthMode, HELP};
 use depotdownloader_mod::engine::{CancelToken, DownloadRequest, ProgressEvent};
 use depotdownloader_mod::manifest::{parse_depotkeys, parse_hex_key, parse_manifest};
 use depotdownloader_mod::Error;
@@ -32,6 +32,26 @@ fn run() -> i32 {
         println!("DepotDownloaderMod {} (Rust)", depotdownloader_mod::VERSION);
         return 0;
     }
+    let auth_mode = match validate_auth_mode(&args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    // QR: aurelia-steam-vent 0.9.0 no lo expone (sin API publica); no se
+    // finge. El camino con cuenta es -username, y aplica igual a depot,
+    // branch protegida, Workshop y -login-only (una sola costura CM).
+    if args.qr {
+        eprintln!(
+            "error: no implementado todavia en el motor Rust: login por QR \
+             (aurelia-steam-vent 0.9.0 no expone QR). Usa -username <cuenta>."
+        );
+        return 4;
+    }
+    if let Some(mode) = auth_mode {
+        return run_auth_mode(&args, mode);
+    }
     let workshop = args.pubfile.is_some() || args.ugc.is_some();
     if workshop && args.manifest_file.is_some() {
         eprintln!("error: -manifestfile no se combina con -pubfile/-ugc (ver --help)");
@@ -44,16 +64,6 @@ fn run() -> i32 {
         return 2;
     }
 
-    // QR: aurelia-steam-vent 0.9.0 no lo expone (sin API publica); no se
-    // finge. El camino con cuenta es -username, y aplica igual a depot,
-    // branch protegida y Workshop (una sola costura de sesion CM).
-    if args.qr {
-        eprintln!(
-            "error: no implementado todavia en el motor Rust: login por QR \
-             (aurelia-steam-vent 0.9.0 no expone QR). Usa -username <cuenta>."
-        );
-        return 4;
-    }
     if args.username.is_some() && args.manifest_file.is_some() {
         eprintln!(
             "aviso: con -manifestfile no hay sesion CM; -username se ignora en esta corrida."
@@ -66,36 +76,8 @@ fn run() -> i32 {
     }
 
     // Cancelacion desde el arranque: tambien cubre la fase CM.
-    let cancel = CancelToken::new();
-    {
-        let cancel = cancel.clone();
-        let _ = ctrlc::set_handler(move || cancel.cancel());
-    }
     let sidecar = depotdownloader_mod::auth::sidecar_mode();
-    // El hilo que lee 'cancel' de stdin NO se arma si stdin es la
-    // terminal: competiría por las teclas con el prompt de
-    // contraseña/código Guard en /dev/tty. En terminal cancela Ctrl+C;
-    // con stdin pipeado (sidecar/supervisor) cancela la línea 'cancel'
-    // y en sidecar también el EOF.
-    if sidecar || !stdin_is_tty() {
-        let cancel = cancel.clone();
-        std::thread::spawn(move || {
-            let stdin = std::io::stdin();
-            for line in stdin.lock().lines() {
-                match line {
-                    Ok(l) if l.trim() == "cancel" => {
-                        cancel.cancel();
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-            if sidecar {
-                cancel.cancel();
-            }
-        });
-    }
+    let cancel = setup_cancel(sidecar);
 
     // Sin -manifestfile: resolver por la costura CM unica (feature cm),
     // anonima o con cuenta segun -username, para depot y Workshop.
@@ -229,20 +211,26 @@ fn run() -> i32 {
         #[cfg(feature = "cm")]
         {
             let branch = args.branch.clone().unwrap_or_else(|| "public".into());
-            // Password de branch: entorno, o prompt TTY sin eco si hay
-            // terminal y no es sidecar. Nunca argv (-branchpassword se
-            // rechaza al parsear).
-            let allow_prompt = {
-                use std::io::IsTerminal;
-                !sidecar && std::io::stderr().is_terminal()
-            };
+            // Password de branch: entorno, archivo o prompt sin eco en
+            // la terminal de control (/dev/tty o CONIN$) si no es
+            // sidecar. Nunca argv (-branchpassword/-betapassword se
+            // rechazan al parsear).
+            let branch_password =
+                match depotdownloader_mod::cm::BranchPassword::from_env_or_file() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return exit_code(&e);
+                    }
+                };
+            let allow_prompt = !sidecar && depotdownloader_mod::auth::tty_available();
             match depotdownloader_mod::cm::resolve(
                 args.app_id.unwrap(),
                 args.depot_id,
                 &branch,
                 args.manifest_id,
                 &auth,
-                depotdownloader_mod::cm::BranchPassword::from_env(),
+                branch_password,
                 allow_prompt,
                 &cancel,
             ) {
@@ -645,6 +633,207 @@ fn run() -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             exit_code(&e)
+        }
+    }
+}
+
+/// Cancelación desde el arranque (cubre login y descarga): Ctrl+C, o
+/// línea `cancel` por stdin cuando stdin no es la terminal (en sidecar
+/// también el EOF). El hilo lector no se arma si stdin es la terminal:
+/// competiría por las teclas con el prompt sin eco en la terminal de
+/// control.
+fn setup_cancel(sidecar: bool) -> CancelToken {
+    let cancel = CancelToken::new();
+    {
+        let cancel = cancel.clone();
+        let _ = ctrlc::set_handler(move || cancel.cancel());
+    }
+    if sidecar || !stdin_is_tty() {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) if l.trim() == "cancel" => {
+                        cancel.cancel();
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            if sidecar {
+                cancel.cancel();
+            }
+        });
+    }
+    cancel
+}
+
+/// Modos sin descarga: `-login-only` (verifica y guarda la sesión),
+/// `-logout` y `-auth-status` (locales, sin red). Salida humana o un
+/// objeto JSON con `--json-progress`; nunca valores secretos.
+fn run_auth_mode(args: &depotdownloader_mod::cli::CliArgs, mode: AuthMode) -> i32 {
+    use depotdownloader_mod::auth::SessionStore;
+    let store = SessionStore::from_env_or_default();
+    let json = args.json_progress;
+    match mode {
+        AuthMode::Status => {
+            let statuses = match &args.username {
+                Some(account) => match store.status(account) {
+                    Ok(Some(s)) => vec![s],
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return exit_code(&e);
+                    }
+                },
+                None => match store.statuses() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return exit_code(&e);
+                    }
+                },
+            };
+            if json {
+                let accounts: Vec<_> = statuses
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({"account": s.account,
+                            "has_refresh_token": s.has_refresh_token,
+                            "has_guard_data": s.has_guard_data,
+                            "steam_id": s.steam_id})
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"auth_status",
+                        "session_file": store.path().display().to_string(),
+                        "accounts": accounts})
+                );
+            } else if statuses.is_empty() {
+                match &args.username {
+                    Some(account) => {
+                        println!("Sin sesion guardada para {account} ({}).", store.path().display())
+                    }
+                    None => println!("Sin sesiones guardadas ({}).", store.path().display()),
+                }
+            } else {
+                for s in &statuses {
+                    println!(
+                        "{}: refresh_token {} guard_data {} steam_id {}",
+                        s.account,
+                        if s.has_refresh_token { "presente" } else { "ausente" },
+                        if s.has_guard_data { "presente" } else { "ausente" },
+                        s.steam_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
+                println!("Almacen: {}", store.path().display());
+            }
+            0
+        }
+        AuthMode::Logout => {
+            let outcome = match &args.username {
+                Some(account) => store.logout(account),
+                None => store.logout_all(),
+            };
+            match outcome {
+                Ok(o) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":"logout",
+                                "account": args.username,
+                                "existed": o.existed,
+                                "had_refresh_token": o.had_refresh_token,
+                                "had_guard_data": o.had_guard_data,
+                                "accounts_removed": o.accounts_removed,
+                                "file_removed": o.file_removed})
+                        );
+                    } else if !o.existed {
+                        match &args.username {
+                            Some(account) => println!("No habia sesion guardada para {account}."),
+                            None => println!("No habia sesiones guardadas."),
+                        }
+                    } else {
+                        match &args.username {
+                            Some(account) => println!(
+                                "Sesion local de {account} borrada (refresh token y guard_data)."
+                            ),
+                            None => println!(
+                                "Sesiones locales borradas: {} cuenta(s) (refresh token y guard_data).",
+                                o.accounts_removed
+                            ),
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit_code(&e)
+                }
+            }
+        }
+        AuthMode::LoginOnly => {
+            #[cfg(feature = "cm")]
+            {
+                let sidecar = depotdownloader_mod::auth::sidecar_mode();
+                let cancel = setup_cancel(sidecar);
+                let auth = depotdownloader_mod::cm::AuthOptions {
+                    username: args.username.clone(),
+                    // login_only fuerza remember: dejar la sesion guardada
+                    // es el sentido del modo.
+                    remember_password: true,
+                    no_mobile: args.no_mobile,
+                    login_id: args.login_id,
+                    sidecar,
+                };
+                match depotdownloader_mod::cm::login_only(&auth, &cancel) {
+                    Ok(o) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"login",
+                                    "account": o.account,
+                                    "steam_id": o.steam_id,
+                                    "via": o.via,
+                                    "token_saved": o.token_saved,
+                                    "session_file": store.path().display().to_string()})
+                            );
+                        } else {
+                            println!(
+                                "Sesion iniciada para {} (via {}, steam_id {}); refresh token guardado en {}.",
+                                o.account,
+                                o.via,
+                                o.steam_id
+                                    .map(|id| id.to_string())
+                                    .unwrap_or_else(|| "-".into()),
+                                store.path().display()
+                            );
+                        }
+                        0
+                    }
+                    Err(Error::Cancelled) => {
+                        eprintln!("Cancelado durante el login.");
+                        3
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        exit_code(&e)
+                    }
+                }
+            }
+            #[cfg(not(feature = "cm"))]
+            {
+                eprintln!(
+                    "error: no implementado en este build (sin feature cm): -login-only \
+                     necesita la sesion CM. -logout y -auth-status si funcionan."
+                );
+                4
+            }
         }
     }
 }

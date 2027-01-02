@@ -1,16 +1,29 @@
 //! FFI C embebible. Contrato en `include/depotdownloader_mod.h`.
 //! Todo puntero que entra se valida; ningun panic cruza la frontera
-//! (catch_unwind) y los secretos viajan dentro del JSON de request en
-//! memoria del proceso anfitrion, nunca por argv.
+//! (catch_unwind). Nunca hay secretos por argv (no hay argv).
 //!
 //! Dos formas de request para `ddm_download_json`:
 //! - Con `manifest_file`: camino historico (manifest local + `cdn_base`
-//!   obligatoria). `branch_password` se rechaza: sin resolucion CM no
-//!   hay donde usarla y aceptarla en silencio seria fingir.
-//! - Sin `manifest_file` y con `app_id`: resolucion CM anonima
-//!   (feature `cm`, default ON) y descarga con el mismo motor. Antes
-//!   del evento `started` se emite `resolved` sin secretos. Sin la
-//!   feature `cm` este camino sale `NotImplemented` (codigo 4).
+//!   obligatoria). `branch_password`/`username`/`pubfile`/`ugc` se
+//!   rechazan: sin resolucion CM no hay donde usarlos y aceptarlos en
+//!   silencio seria fingir.
+//! - Sin `manifest_file`: resolucion CM (feature `cm`, default ON) y
+//!   descarga con el mismo motor. Depot con `app_id` (branch incluida,
+//!   protegida o no) o Workshop con `pubfile`/`ugc` (`app_id` opcional
+//!   en `pubfile`: sale del item). Con `username` la sesion es con
+//!   cuenta; sin el, anonima. Antes del evento `started` se emite
+//!   `resolved` sin secretos. Sin la feature `cm` este camino sale
+//!   `NotImplemented` (codigo 4).
+//!
+//! Password de cuenta NUNCA por JSON: un campo `password` se rechaza
+//! sin filtrar su valor. La cuenta entra por sesion guardada (refresh
+//! token del almacen), `DDM_PASSWORD` o `DDM_PASSWORD_FILE` del proceso
+//! anfitrion; el FFI no hace prompts (semantica sidecar: Guard solo por
+//! confirmacion en la app o `DDM_GUARD_CODE`). `branch_password` sigue
+//! aceptandose en el JSON en proceso por compatibilidad con el
+//! contrato existente; si falta, se lee de `DDM_BRANCH_PASSWORD` o
+//! `DDM_BRANCH_PASSWORD_FILE`. Ningun secreto va a logs, errores ni
+//! eventos.
 //!
 //! Un campo opcional en `null` equivale a omitirlo.
 
@@ -56,7 +69,14 @@ pub unsafe extern "C" fn ddm_cancel_token_free(token: *mut c_void) {
 /// depot key de override) que no deben aparecer ni en un panic de test.
 #[cfg_attr(not(feature = "cm"), allow(dead_code))]
 struct CmRequest {
-    app_id: u32,
+    /// Requerido para depot; opcional en Workshop `-pubfile`.
+    app_id: Option<u32>,
+    username: Option<String>,
+    remember_password: bool,
+    no_mobile: bool,
+    login_id: Option<u32>,
+    pubfile: Option<u64>,
+    ugc: Option<u64>,
     depot_id: Option<u32>,
     branch: String,
     manifest_id: Option<u64>,
@@ -73,6 +93,9 @@ struct CmRequest {
     /// Override: unica base CDN en vez de las descubiertas por CM.
     cdn_base_override: Option<String>,
     previous_manifest_file: Option<String>,
+    /// Archivo de claves provistas (`depotId;hexKey` por linea), como
+    /// `-depotkeys` del CLI. `depot_key_hex` tiene precedencia.
+    depot_keys_file: Option<String>,
 }
 
 /// Campo presente y no `null` (`null` = omitido, como serializan
@@ -140,22 +163,41 @@ fn opt_bool(req: &serde_json::Value, key: &str, default: bool) -> Result<bool, c
 /// Parsea y valida el request CM (sin red). Los mensajes de error nunca
 /// incluyen valores de campos secretos.
 fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> {
-    // Caminos que el FFI no expone: error honesto, nunca ignorarlos en
-    // silencio y bajar anonimo como si nada.
-    for key in ["username", "password", "pubfile", "ugc"] {
-        if present(req, key).is_some() {
-            return Err(crate::Error::NotImplemented(format!(
-                "request: {key} no esta expuesto por FFI (solo resolucion CM anonima de depot)"
-            )));
-        }
-    }
-    if present(req, "depot_keys_file").is_some() {
+    // La password de cuenta nunca viaja por JSON (quedaria en memoria
+    // del host serializada, logs de request, etc.): sesion guardada,
+    // DDM_PASSWORD o DDM_PASSWORD_FILE. Sin eco del valor.
+    if present(req, "password").is_some() {
         return Err(config_err(
-            "request: depot_keys_file no aplica al camino CM; usar depot_key_hex".into(),
+            "request: password no se acepta por JSON; la cuenta entra por sesion \
+             guardada, DDM_PASSWORD o DDM_PASSWORD_FILE (login previo con \
+             -login-only -username <cuenta> -remember-password)"
+                .into(),
         ));
     }
-    let app_id = opt_positive_u32(req, "app_id")?
-        .ok_or_else(|| config_err("request sin app_id (ni manifest_file)".into()))?;
+    if opt_bool(req, "qr", false)? {
+        return Err(crate::Error::NotImplemented(
+            "request: login por QR no soportado (aurelia-steam-vent 0.9.0 no lo \
+             expone); usar username"
+                .into(),
+        ));
+    }
+    let pubfile = opt_positive_u64(req, "pubfile")?;
+    let ugc = opt_positive_u64(req, "ugc")?;
+    let workshop = pubfile.is_some() || ugc.is_some();
+    let app_id = opt_positive_u32(req, "app_id")?;
+    if app_id.is_none() && !workshop {
+        return Err(config_err(
+            "request sin app_id (ni manifest_file, pubfile o ugc)".into(),
+        ));
+    }
+    let username = match opt_non_empty_string(req, "username")? {
+        Some(u) if u.chars().any(|c| c.is_control() || c.is_whitespace()) => {
+            return Err(config_err(
+                "request: username con espacios o caracteres de control".into(),
+            ))
+        }
+        other => other,
+    };
     let output_dir = opt_non_empty_string(req, "output_dir")?
         .ok_or_else(|| config_err("request sin output_dir".into()))?;
     let branch = match opt_non_empty_string(req, "branch")? {
@@ -167,13 +209,27 @@ fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> 
         Some(b) => b,
         None => "public".to_string(),
     };
+    // Password vacia = sin password (mismo criterio que BranchPassword).
+    let branch_password = opt_string(req, "branch_password")?.filter(|s| !s.is_empty());
+    if workshop {
+        // Workshop no tiene branch ni manifest puntual: aceptarlos en
+        // silencio seria fingir que aplican.
+        if branch != "public" || branch_password.is_some() {
+            return Err(config_err(
+                "request: branch/branch_password no aplican a Workshop (pubfile/ugc)".into(),
+            ));
+        }
+        if present(req, "manifest_id").is_some() {
+            return Err(config_err(
+                "request: manifest_id no aplica a Workshop (pubfile/ugc)".into(),
+            ));
+        }
+    }
     let max_concurrent = match opt_positive_u64(req, "max_concurrent")? {
         None => crate::engine::DEFAULT_MAX_CONCURRENT,
         Some(n) => usize::try_from(n)
             .map_err(|_| config_err("request: max_concurrent fuera de rango".into()))?,
     };
-    // Password vacia = sin password (mismo criterio que BranchPassword).
-    let branch_password = opt_string(req, "branch_password")?.filter(|s| !s.is_empty());
     let depot_key_override = match opt_string(req, "depot_key_hex")? {
         None => None,
         Some(hex_key) => Some(parse_hex_key(&hex_key)?),
@@ -190,6 +246,12 @@ fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> 
     };
     Ok(CmRequest {
         app_id,
+        username,
+        remember_password: opt_bool(req, "remember_password", false)?,
+        no_mobile: opt_bool(req, "no_mobile", false)?,
+        login_id: opt_positive_u32(req, "login_id")?,
+        pubfile,
+        ugc,
         depot_id: opt_positive_u32(req, "depot_id")?,
         branch,
         manifest_id: opt_positive_u64(req, "manifest_id")?,
@@ -203,6 +265,7 @@ fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> 
         depot_key_override,
         cdn_base_override,
         previous_manifest_file: opt_non_empty_string(req, "previous_manifest_file")?,
+        depot_keys_file: opt_non_empty_string(req, "depot_keys_file")?,
     })
 }
 
@@ -317,6 +380,30 @@ fn run_manifest_json(
     cancel: &CancelToken,
     emit: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<(), crate::Error> {
+    // Password de cuenta nunca por JSON, tampoco en este camino.
+    if present(req, "password").is_some() {
+        return Err(config_err(
+            "request: password no se acepta por JSON; la cuenta entra por sesion \
+             guardada, DDM_PASSWORD o DDM_PASSWORD_FILE"
+                .into(),
+        ));
+    }
+    // Con manifest local no hay resolucion CM donde usar cuenta,
+    // Workshop ni branch protegida: aceptarlos en silencio seria fingir.
+    for key in ["username", "pubfile", "ugc", "branch_password"] {
+        if present(req, key).is_some() {
+            return Err(crate::Error::NotImplemented(format!(
+                "request: {key} requiere resolucion CM (request sin manifest_file)"
+            )));
+        }
+    }
+    if opt_bool(req, "qr", false)? {
+        return Err(crate::Error::NotImplemented(
+            "request: login por QR no soportado (aurelia-steam-vent 0.9.0 no lo \
+             expone); usar username"
+                .into(),
+        ));
+    }
     let get_str = |key: &str| req.get(key).and_then(|v| v.as_str()).map(|s| s.to_string());
     let manifest_path = get_str("manifest_file")
         .ok_or_else(|| crate::Error::Config("request sin manifest_file".into()))?;
@@ -349,14 +436,6 @@ fn run_manifest_json(
             crate::Error::Config("manifest con filenames cifrados requiere depot key".into())
         })?;
         decrypt_filenames(&mut manifest, &key)?;
-    }
-    // branch_password en proceso (no argv): con manifest local no hay
-    // resolucion CM donde usarla, asi que aceptarla en silencio seria
-    // fingir. Error honesto; el camino CM la acepta via JSON.
-    if present(req, "branch_password").is_some() {
-        return Err(crate::Error::NotImplemented(
-            "branch_password por FFI requiere resolucion CM (request sin manifest_file, con app_id)".into(),
-        ));
     }
     let delta = req.get("delta").and_then(|v| v.as_bool()).unwrap_or(true);
     let output_path = PathBuf::from(&output_dir);
@@ -399,8 +478,124 @@ fn run_manifest_json(
     download_and_emit(&request, cancel, emit)
 }
 
-/// Camino CM anonimo: resuelve (cancelable con el mismo token), emite
-/// `resolved` y baja con el motor comun, igual que cablea el CLI.
+/// Claves provistas del request (`depot_keys_file`), leidas antes de
+/// tocar la red para fallar rapido si el archivo no esta.
+#[cfg_attr(not(feature = "cm"), allow(dead_code))]
+fn load_provided_keys(req: &CmRequest) -> Result<Vec<(u32, [u8; 32])>, crate::Error> {
+    match &req.depot_keys_file {
+        None => Ok(Vec::new()),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| crate::Error::Io(format!("leer depotkeys {path}: {e}")))?;
+            parse_depotkeys(&text)
+        }
+    }
+}
+
+/// Descarga un depot ya resuelto por CM (normal o de Workshop) con el
+/// motor comun y emite `resolved` + eventos historicos. La depot key
+/// efectiva: `depot_key_hex` > `depot_keys_file` (por depot o por app)
+/// > la que resolvio CM.
+#[cfg(feature = "cm")]
+fn download_resolved(
+    req: &mut CmRequest,
+    provided_keys: &[(u32, [u8; 32])],
+    resolved: crate::cm::ResolvedDepot,
+    cancel: &CancelToken,
+    emit: &(dyn Fn(&str) + Send + Sync),
+) -> Result<(), crate::Error> {
+    if cancel.is_cancelled() {
+        return Err(crate::Error::Cancelled);
+    }
+    let depot_key = req
+        .depot_key_override
+        .or_else(|| {
+            crate::workshop::pick_provided_key(provided_keys, resolved.depot_id, resolved.app_id)
+        })
+        .or(resolved.depot_key);
+    let mut manifest = resolved.manifest;
+    if manifest.depot_id == 0 {
+        manifest.depot_id = resolved.depot_id;
+    } else if manifest.depot_id != resolved.depot_id {
+        return Err(crate::Error::Manifest(format!(
+            "manifest resuelto es del depot {} y CM resolvio el depot {}",
+            manifest.depot_id, resolved.depot_id
+        )));
+    }
+    if manifest.gid == 0 {
+        manifest.gid = resolved.gid;
+    } else if manifest.gid != resolved.gid {
+        return Err(crate::Error::Manifest(format!(
+            "manifest resuelto tiene gid {} y CM resolvio el gid {}",
+            manifest.gid, resolved.gid
+        )));
+    }
+    if manifest.filenames_encrypted {
+        let key = depot_key.ok_or_else(|| {
+            crate::Error::Config("manifest con filenames cifrados requiere depot key".into())
+        })?;
+        decrypt_filenames(&mut manifest, &key)?;
+    }
+    // Override cdn_base: unica base, sin token de cuenta (como
+    // DDM_CDN_BASE en el CLI). Sin override: bases descubiertas.
+    let (cdn_base, cdn_bases, cdn_auth_token, effective_bases) = match req.cdn_base_override.take()
+    {
+        Some(base) => (base, Vec::new(), None, 1usize),
+        None if resolved.cdn_bases.is_empty() => {
+            return Err(crate::Error::Network(
+                "resolucion CM sin servidores CDN".into(),
+            ))
+        }
+        None => {
+            let count = resolved.cdn_bases.len();
+            (
+                String::new(),
+                resolved.cdn_bases,
+                resolved.cdn_auth_token,
+                count,
+            )
+        }
+    };
+    let output_path = PathBuf::from(&req.output_dir);
+    let previous = load_previous(
+        req.delta,
+        req.previous_manifest_file.as_deref(),
+        &output_path,
+        resolved.depot_id,
+        depot_key.as_ref(),
+    )?;
+    emit(&resolved_event_json(
+        resolved.app_id,
+        resolved.depot_id,
+        &resolved.branch,
+        resolved.gid,
+        effective_bases,
+    ));
+    let request = DownloadRequest {
+        app_id: resolved.app_id,
+        manifest,
+        depot_key,
+        output_dir: output_path,
+        max_concurrent: req.max_concurrent,
+        cdn_base,
+        cdn_bases,
+        cdn_auth_token,
+        validate: req.validate,
+        previous,
+        branch: resolved.branch,
+        delta: req.delta,
+        delete_obsolete: req.delete_obsolete,
+        record_installed: req.record_installed,
+    };
+    download_and_emit(&request, cancel, emit)
+}
+
+/// Camino CM: depot (anonimo o con cuenta, branch protegida incluida)
+/// o Workshop (`pubfile`/`ugc`, legacy o depot), sobre la misma costura
+/// de sesion que el CLI. Sin prompts: la cuenta entra por sesion
+/// guardada o `DDM_PASSWORD`/`DDM_PASSWORD_FILE` del proceso anfitrion
+/// (semantica sidecar) y la password de branch por el JSON en proceso
+/// (compatibilidad) o `DDM_BRANCH_PASSWORD`/`DDM_BRANCH_PASSWORD_FILE`.
 #[cfg_attr(not(feature = "cm"), allow(unused_mut, unused_variables))]
 fn run_cm_json(
     mut req: CmRequest,
@@ -415,108 +610,103 @@ fn run_cm_json(
     {
         let _ = emit;
         Err(crate::Error::NotImplemented(
-            "resolucion CM anonima por FFI requiere la feature cm (default); \
+            "resolucion CM por FFI requiere la feature cm (default); \
              este build es --no-default-features: usar manifest_file + cdn_base"
                 .into(),
         ))
     }
     #[cfg(feature = "cm")]
     {
-        // Password solo del JSON en proceso: sin prompt TTY (el host
-        // manda) y sin leer el entorno del proceso anfitrion.
-        let password = req
-            .branch_password
-            .take()
-            .and_then(crate::cm::BranchPassword::new);
+        let provided_keys = load_provided_keys(&req)?;
+        let auth = crate::cm::AuthOptions {
+            username: req.username.clone(),
+            remember_password: req.remember_password,
+            no_mobile: req.no_mobile,
+            login_id: req.login_id,
+            // El host manda: nunca prompt en la terminal del proceso.
+            sidecar: true,
+        };
+        if req.pubfile.is_some() || req.ugc.is_some() {
+            let resolution = crate::cm::resolve_workshop(
+                req.app_id,
+                req.pubfile,
+                req.ugc,
+                req.depot_id,
+                &provided_keys,
+                req.depot_key_override,
+                &auth,
+                cancel,
+            )?;
+            return match resolution {
+                crate::cm::WorkshopResolution::Legacy {
+                    app_id,
+                    item_id,
+                    filename,
+                    file_size,
+                    file_url,
+                } => {
+                    // resolved sin la file_url (puede traer token).
+                    emit(
+                        &serde_json::json!({"event":"resolved","app_id":app_id,
+                            "workshop_item":item_id,"legacy":true,
+                            "filename":filename,"file_size":file_size})
+                        .to_string(),
+                    );
+                    emit(
+                        &serde_json::json!({"event":"started","total_bytes":file_size,
+                            "total_chunks":1,"skipped_chunks":0})
+                        .to_string(),
+                    );
+                    let output_path = PathBuf::from(&req.output_dir);
+                    let report = crate::workshop::download_legacy(
+                        &file_url,
+                        &filename,
+                        &output_path,
+                        file_size,
+                        cancel,
+                        &|done, total| {
+                            emit(
+                                &serde_json::json!({"event":"progress",
+                                    "done_bytes":done,"total_bytes":total,
+                                    "done_chunks":if total > 0 && done >= total {1} else {0},
+                                    "total_chunks":1})
+                                .to_string(),
+                            );
+                        },
+                    )?;
+                    emit(
+                        &serde_json::json!({"event":"done",
+                            "downloaded_bytes":report.bytes,"total_bytes":report.bytes,
+                            "chunks_downloaded":1,"chunks_skipped":0,"files_completed":1})
+                        .to_string(),
+                    );
+                    Ok(())
+                }
+                crate::cm::WorkshopResolution::Depot(resolved) => {
+                    download_resolved(&mut req, &provided_keys, resolved, cancel, emit)
+                }
+            };
+        }
+        let app_id = req
+            .app_id
+            .ok_or_else(|| config_err("request sin app_id (ni pubfile/ugc)".into()))?;
+        // Branch password: JSON en proceso (compatibilidad del contrato)
+        // o entorno/archivo del anfitrion. Sin prompt.
+        let branch_password = match req.branch_password.take() {
+            Some(p) => crate::cm::BranchPassword::new(p),
+            None => crate::cm::BranchPassword::from_env_or_file()?,
+        };
         let resolved = crate::cm::resolve(
-            req.app_id,
+            app_id,
             req.depot_id,
             &req.branch,
             req.manifest_id,
-            &crate::cm::AuthOptions::default(),
-            password,
+            &auth,
+            branch_password,
             false,
             cancel,
         )?;
-        if cancel.is_cancelled() {
-            return Err(crate::Error::Cancelled);
-        }
-        let depot_key = req.depot_key_override.or(resolved.depot_key);
-        let mut manifest = resolved.manifest;
-        if manifest.depot_id == 0 {
-            manifest.depot_id = resolved.depot_id;
-        } else if manifest.depot_id != resolved.depot_id {
-            return Err(crate::Error::Manifest(format!(
-                "manifest resuelto es del depot {} y CM resolvio el depot {}",
-                manifest.depot_id, resolved.depot_id
-            )));
-        }
-        if manifest.gid == 0 {
-            manifest.gid = resolved.gid;
-        } else if manifest.gid != resolved.gid {
-            return Err(crate::Error::Manifest(format!(
-                "manifest resuelto tiene gid {} y CM resolvio el gid {}",
-                manifest.gid, resolved.gid
-            )));
-        }
-        if manifest.filenames_encrypted {
-            let key = depot_key.ok_or_else(|| {
-                crate::Error::Config("manifest con filenames cifrados requiere depot key".into())
-            })?;
-            decrypt_filenames(&mut manifest, &key)?;
-        }
-        // Override cdn_base: unica base, sin token de cuenta (como
-        // DDM_CDN_BASE en el CLI). Sin override: bases descubiertas.
-        let (cdn_base, cdn_bases, cdn_auth_token, effective_bases) =
-            match req.cdn_base_override.take() {
-                Some(base) => (base, Vec::new(), None, 1usize),
-                None if resolved.cdn_bases.is_empty() => {
-                    return Err(crate::Error::Network(
-                        "resolucion CM sin servidores CDN".into(),
-                    ))
-                }
-                None => {
-                    let count = resolved.cdn_bases.len();
-                    (
-                        String::new(),
-                        resolved.cdn_bases,
-                        resolved.cdn_auth_token,
-                        count,
-                    )
-                }
-            };
-        let output_path = PathBuf::from(&req.output_dir);
-        let previous = load_previous(
-            req.delta,
-            req.previous_manifest_file.as_deref(),
-            &output_path,
-            resolved.depot_id,
-            depot_key.as_ref(),
-        )?;
-        emit(&resolved_event_json(
-            resolved.app_id,
-            resolved.depot_id,
-            &resolved.branch,
-            resolved.gid,
-            effective_bases,
-        ));
-        let request = DownloadRequest {
-            app_id: resolved.app_id,
-            manifest,
-            depot_key,
-            output_dir: output_path,
-            max_concurrent: req.max_concurrent,
-            cdn_base,
-            cdn_bases,
-            cdn_auth_token,
-            validate: req.validate,
-            previous,
-            branch: resolved.branch,
-            delta: req.delta,
-            delete_obsolete: req.delete_obsolete,
-            record_installed: req.record_installed,
-        };
-        download_and_emit(&request, cancel, emit)
+        download_resolved(&mut req, &provided_keys, resolved, cancel, emit)
     }
 }
 
@@ -534,12 +724,15 @@ fn run_json(
     }
     if present(&req, "manifest_file").is_some() {
         run_manifest_json(&req, cancel, emit)
-    } else if present(&req, "app_id").is_some() {
+    } else if present(&req, "app_id").is_some()
+        || present(&req, "pubfile").is_some()
+        || present(&req, "ugc").is_some()
+    {
         run_cm_json(parse_cm_request(&req)?, cancel, emit)
     } else {
         Err(crate::Error::Config(
-            "request sin manifest_file ni app_id: manifest local (manifest_file + cdn_base) \
-             o resolucion CM anonima (app_id + output_dir)"
+            "request sin manifest_file, app_id, pubfile ni ugc: manifest local \
+             (manifest_file + cdn_base) o resolucion CM (app_id/pubfile/ugc + output_dir)"
                 .into(),
         ))
     }
@@ -663,7 +856,7 @@ mod tests {
     #[test]
     fn cm_minimo_aplica_defaults() {
         let req = parse(r#"{"app_id":480,"output_dir":"/tmp/spacewar"}"#).unwrap();
-        assert_eq!(req.app_id, 480);
+        assert_eq!(req.app_id, Some(480));
         assert_eq!(req.depot_id, None);
         assert_eq!(req.branch, "public");
         assert_eq!(req.manifest_id, None);
@@ -769,19 +962,52 @@ mod tests {
     }
 
     #[test]
-    fn cm_rechaza_caminos_no_expuestos() {
-        for key in ["username", "password", "pubfile", "ugc"] {
-            let json = format!(r#"{{"app_id":480,"output_dir":"d","{key}":"x"}}"#);
-            match parse(&json) {
-                Err(crate::Error::NotImplemented(_)) => {}
-                Err(e) => panic!(
-                    "{key}: se esperaba NotImplemented, codigo {}",
-                    exit_code(&e)
-                ),
-                Ok(_) => panic!("{key}: parseo ok y no debia"),
-            }
+    fn cm_cuenta_y_workshop_aceptados_password_json_rechazada() {
+        // Cuenta + branch: username/remember/no_mobile/login_id opcionales.
+        let req = parse(
+            r#"{"app_id":480,"output_dir":"d","username":"cuenta",
+                "remember_password":true,"no_mobile":true,"login_id":42,
+                "branch":"beta"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.username.as_deref(), Some("cuenta"));
+        assert!(req.remember_password && req.no_mobile);
+        assert_eq!(req.login_id, Some(42));
+        assert_eq!(req.branch, "beta");
+        // Workshop sin app_id (sale del item) y con ugc + cuenta.
+        let req = parse(r#"{"output_dir":"d","pubfile":123}"#).unwrap();
+        assert_eq!(req.app_id, None);
+        assert_eq!(req.pubfile, Some(123));
+        let req = parse(r#"{"app_id":440,"output_dir":"d","ugc":456,"username":"cuenta"}"#).unwrap();
+        assert_eq!(req.ugc, Some(456));
+        // depot_keys_file ahora aplica al camino CM/Workshop.
+        let req = parse(r#"{"app_id":480,"output_dir":"d","depot_keys_file":"k.txt"}"#).unwrap();
+        assert_eq!(req.depot_keys_file.as_deref(), Some("k.txt"));
+        // Password de cuenta por JSON: rechazada sin filtrar el valor.
+        let msg = expect_config(
+            r#"{"app_id":480,"output_dir":"d","username":"cuenta","password":"secreta"}"#,
+        );
+        assert!(!msg.contains("secreta"), "{msg}");
+        assert!(msg.contains("DDM_PASSWORD"), "{msg}");
+        // QR por FFI: exit 4 honesto.
+        match parse(r#"{"app_id":480,"output_dir":"d","qr":true}"#) {
+            Err(crate::Error::NotImplemented(m)) => assert!(m.contains("QR"), "{m}"),
+            Err(e) => panic!("se esperaba NotImplemented, codigo {}", exit_code(&e)),
+            Ok(_) => panic!("qr parseo ok y no debia"),
         }
-        expect_config(r#"{"app_id":480,"output_dir":"d","depot_keys_file":"k.txt"}"#);
+        // Combinaciones sin sentido: config, no silencio.
+        for json in [
+            r#"{"output_dir":"d","pubfile":123,"branch":"beta"}"#,
+            r#"{"output_dir":"d","pubfile":123,"branch_password":"x"}"#,
+            r#"{"output_dir":"d","ugc":456,"manifest_id":7}"#,
+            r#"{"app_id":480,"output_dir":"d","username":"con espacio"}"#,
+            r#"{"app_id":480,"output_dir":"d","username":""}"#,
+            r#"{"app_id":480,"output_dir":"d","pubfile":0}"#,
+            r#"{"app_id":480,"output_dir":"d","ugc":"456"}"#,
+            r#"{"app_id":480,"output_dir":"d","login_id":0}"#,
+        ] {
+            expect_config(json);
+        }
     }
 
     #[test]

@@ -44,9 +44,12 @@ Esto es la posición de licencias del proyecto, no asesoría legal.
   (`depotId;hexKey` por línea) o entorno `DDM_DEPOT_KEY`; contraseña de
   cuenta por `DDM_PASSWORD`, `DDM_PASSWORD_FILE` o prompt sin eco (ver
   «Login con cuenta»); password de branch por entorno
-  `DDM_BRANCH_PASSWORD` o prompt TTY sin eco (en el FFI, dentro del
-  JSON de request en proceso); `-password` y `-branchpassword` por
-  argv se rechazan sin filtrar el valor. TLS con
+  `DDM_BRANCH_PASSWORD`, archivo `DDM_BRANCH_PASSWORD_FILE` o prompt
+  sin eco en la terminal de control (en el FFI, dentro del JSON de
+  request en proceso por compatibilidad, o entorno/archivo del
+  anfitrión; la password de cuenta nunca va por JSON); `-password`,
+  `-branchpassword` y `-betapassword` por argv se rechazan sin filtrar
+  el valor. `-beta` es alias de `-branch`. TLS con
   rustls (ureq), sin OpenSSL del sistema.
 - **Delta entre manifests**: al completar se persiste el manifest
   instalado (`<destino>/.DepotDownloader/manifest-<depot>-<gid>.json` +
@@ -85,22 +88,33 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   El FFI (`ddm_download_json`, contrato en
   `include/depotdownloader_mod.h`) acepta dos formas de request: con
   `manifest_file` el camino histórico (manifest local + `cdn_base`
-  obligatoria, `branch_password` rechazada con código 4) y sin
-  `manifest_file` con `app_id` la **resolución CM anónima** (feature
-  `cm`): `depot_id`/`branch` (default `public`)/`manifest_id`
-  opcionales, `output_dir` requerido, `max_concurrent`/`validate`/
-  `delta`/`delete_obsolete`/`record_installed` como siempre,
-  `branch_password` opcional en proceso vía JSON (nunca logueada ni
-  en errores/eventos, sin prompt ni entorno), `depot_key_hex`
-  override de la key resuelta y `cdn_base` override como única base
-  en vez de las descubiertas (sin token CDN). Antes de `started`
-  emite `{"event":"resolved","app_id":N,"depot_id":N,"branch":"...",
-  "gid":N,"cdn_bases":N}` sin secretos (`cdn_bases` efectivo: 1 con
-  override); el token cancela también durante la resolución. Sin
-  feature `cm` el camino CM sale 4 honesto. Cuenta
-  (`username`/`password`) y Workshop (`pubfile`/`ugc`) por FFI no
-  están expuestos: código 4 sin tocar la red. Códigos FFI: 0 ok, 1
-  error, 2 config, 3 cancelado, 4 no implementado, 5 autenticación.
+  obligatoria; `branch_password`/`username`/`pubfile`/`ugc` rechazados
+  con código 4) y sin `manifest_file` la **resolución CM** (feature
+  `cm`): depot con `app_id` (`depot_id`/`branch` default
+  `public`/`manifest_id` opcionales) o Workshop con `pubfile`/`ugc`
+  (`app_id` opcional en `pubfile`, precedencia de `pubfile` sobre
+  `ugc`; legacy descarga el archivo a `output_dir`, moderno baja el
+  depot de workshop), `output_dir` requerido,
+  `max_concurrent`/`validate`/`delta`/`delete_obsolete`/
+  `record_installed` como siempre, `depot_key_hex` override y
+  `depot_keys_file` de claves provistas (por depot o por app),
+  `cdn_base` override como única base en vez de las descubiertas (sin
+  token CDN) y `branch_password` opcional en proceso vía JSON
+  (compatibilidad; si falta, `DDM_BRANCH_PASSWORD`/
+  `DDM_BRANCH_PASSWORD_FILE` del anfitrión, sin prompt). Con
+  `username` (+ `remember_password`/`no_mobile`/`login_id`
+  opcionales) la sesión es con cuenta: **password de cuenta nunca por
+  JSON** (un campo `password` sale código 2 sin filtrar el valor);
+  entra por sesión guardada, `DDM_PASSWORD` o `DDM_PASSWORD_FILE` del
+  proceso anfitrión, sin prompts (Guard por confirmación en la app o
+  `DDM_GUARD_CODE`), igual que el sidecar. Antes de `started` emite
+  `{"event":"resolved",...}` sin secretos (depot:
+  `app_id`/`depot_id`/`branch`/`gid`/`cdn_bases` efectivo, 1 con
+  override; Workshop legacy: `app_id`/`workshop_item`/`legacy`/
+  `filename`/`file_size`, nunca la `file_url`); el token cancela
+  también durante la resolución. Sin feature `cm` el camino CM sale 4
+  honesto; `qr:true` también. Códigos FFI: 0 ok, 1 error, 2 config, 3
+  cancelado, 4 no implementado, 5 autenticación.
 - **Sesión CM única, anónima o con cuenta** (feature `cm`, default ON):
   sin `-manifestfile`, el motor entra anónimo o con `-username` (ver
   «Login con cuenta») por una sola costura (`Session` en `src/cm.rs`) y
@@ -144,7 +158,9 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   `Encountered 401` (los substrings que BlueStar clasifica como "se
   necesita cuenta dueña"), nunca exit 0 sin archivos ni exit 4
   genérico, y con `-username` de la cuenta dueña baja por la misma
-  sesión. Colecciones no se expanden (error claro).
+  sesión. Colecciones no se expanden (error claro, y mandan sobre
+  `file_url`/`hcontent_file`, que en una colección pueden ser la
+  preview).
 - **Branch protegida con password** (feature `cm`): PICS propio
   conservando KV y access token (branches `pwdrequired`,
   `encryptedmanifests` en forma `encrypted_gid_2` y vieja,
@@ -152,7 +168,10 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   `job`/`service_method` con `aurelia-steam-vent-proto =0.7.0` directo,
   descifrado del gid AES-256-ECB/PKCS7 con el hash de branch y request
   code con `app_branch`/`branch_password_hash`. Password solo por
-  `DDM_BRANCH_PASSWORD` o prompt TTY sin eco (Unix; en Windows, entorno).
+  `DDM_BRANCH_PASSWORD`, `DDM_BRANCH_PASSWORD_FILE` o prompt sin eco en
+  la terminal de control (mismo mecanismo que la contraseña de cuenta:
+  termios en `/dev/tty`, `SetConsoleMode` en `CONIN$`; la rama Windows
+  no está verificada en Windows real).
   **Verificado con fixtures/mock, no en vivo**: falta una branch pública
   con password conocida autorizada para confirmar que la sesión anónima
   alcanza y que el plaintext del gid es u64 LE (inferencia fuerte de la
@@ -179,9 +198,10 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   cancel por stdin → gracia → kill de grupo, timeout duro y EOF de
   stdin cancela en modo `DDM_SIDECAR=1` (padre muerto ≠ huérfano);
   fixture 16 MiB en 0,63 s, RSS pico 32,7 MiB, e2e 22/22. El FFI con
-  resolución CM anónima ya está implementado de este lado (ver
-  arriba); enlazarlo desde Blood y verificar `std/ffi` por target es
-  el frente siguiente, todavía no verificado en vivo desde Blood.
+  resolución CM (anónima, con cuenta y Workshop) ya está implementado
+  de este lado (ver arriba); enlazarlo desde Blood y verificar
+  `std/ffi` por target es el frente siguiente, todavía no verificado
+  en vivo desde Blood.
 - Interop con instalaciones de DepotDownloader (`depot.config` no se
   lee): el primer update reusa por verificación en disco, sin borrado
   de obsoletos hasta tener manifest anterior propio.
@@ -195,6 +215,11 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
 ./DepotDownloaderMod -app <id> -depot <id> -username <cuenta> -remember-password -dir ./juego
 # Siguientes: re-login con el token guardado, sin contraseña ni Guard
 ./DepotDownloaderMod -app <id> -depot <id> -username <cuenta> -dir ./juego
+# Solo login (sin descargar): verifica y deja la sesión guardada
+./DepotDownloaderMod -login-only -username <cuenta>
+# Estado local y logout (sin red)
+./DepotDownloaderMod -auth-status [-username <cuenta>] [--json-progress]
+./DepotDownloaderMod -logout [-username <cuenta>]
 ```
 
 - **Orden**: refresh token guardado vigente → contraseña. Si Steam
@@ -223,6 +248,21 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   que DepotDownloader. Borrar el archivo = olvidar la cuenta (Steam no
   ofrece revocación por esta vía). Nunca va en argv, logs ni JSON de
   progreso.
+- **Login-solo / logout / estado**: `-login-only -username <cuenta>`
+  establece la sesión por la misma costura (token guardado o
+  contraseña + Guard), la cierra sin descargar y guarda el refresh
+  token (implica `-remember-password`; si no se pudo persistir, error).
+  No se combina con opciones de descarga (exit 2). `-auth-status`
+  muestra el estado local (presencia de refresh token/guard_data y
+  steam_id, sin valores y sin red: no valida el token contra Steam) de
+  una cuenta o de todas. `-logout` borra la entrada local completa
+  (refresh token, guard_data, machine id) de una cuenta o de todas,
+  reescribiendo el almacén atómicamente; si no quedan cuentas el
+  archivo se sobrescribe con ceros y se borra (borrado lógico: no
+  garantiza wipe físico en SSD). No revoca nada del lado de Steam.
+  `-logout`/`-auth-status` funcionan también sin feature `cm`;
+  `-login-only` sin `cm` sale exit 4. Con `--json-progress` los tres
+  emiten un objeto JSON (`login`/`logout`/`auth_status`) sin secretos.
 - **Sidecar** (`DDM_SIDECAR=1`): stdin es el canal de cancelación, así
   que no hay prompts. Login solo con token guardado o
   `DDM_PASSWORD`/`DDM_PASSWORD_FILE` (+ `DDM_GUARD_CODE` si Steam pide
@@ -255,7 +295,10 @@ DDM_CDN_BASE=http://127.0.0.1:8080 ./target/release/DepotDownloaderMod \
 
 Como librería: ver `include/depotdownloader_mod.h` (FFI) o la API Rust
 (`depotdownloader_mod::{download, DownloadRequest, CancelToken}`).
-Request FFI CM anónimo (Spacewar) y eventos:
+Request FFI CM (Spacewar anónimo; con cuenta se agrega
+`"username":"cuenta"` y la password entra por sesión guardada o
+entorno/archivo del anfitrión, nunca por JSON; Workshop:
+`{"pubfile":123,"output_dir":"./item"}`) y eventos:
 
 ```json
 {"app_id":480,"depot_id":481,"output_dir":"./spacewar"}

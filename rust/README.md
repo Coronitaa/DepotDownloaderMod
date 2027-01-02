@@ -113,7 +113,9 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   override; Workshop legacy: `app_id`/`workshop_item`/`legacy`/
   `filename`/`file_size`, nunca la `file_url`); el token cancela
   también durante la resolución. Sin feature `cm` el camino CM sale 4
-  honesto; `qr:true` también. Códigos FFI: 0 ok, 1 error, 2 config, 3
+  honesto. Con `qr:true` (sin `username`) el login es escaneando con
+  la app de Steam y emite eventos `qr_challenge` (challenge_url +
+  qr_ascii) por el callback. Códigos FFI: 0 ok, 1 error, 2 config, 3
   cancelado, 4 no implementado, 5 autenticación.
 - **Sesión CM única, anónima o con cuenta** (feature `cm`, default ON):
   sin `-manifestfile`, el motor entra anónimo o con `-username` (ver
@@ -179,10 +181,16 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
 
 **Todavía no** (error honesto, exit 4, nunca éxito falso):
 
-- Login por **QR**: `aurelia-steam-vent` 0.9.0 no lo expone (sin API
-  pública; haría falta parchear el fork). `-qr` sale exit 4 honesto y
-  sugiere `-username`. Captcha de login tampoco se puede responder
-  (Steam puede exigirlo; sale exit 5 con el mensaje). Branch protegida
+- Login por **QR**: implementado sin forkear aurelia (que no lo
+  expone): begin/poll HTTP propio contra `IAuthenticationService`
+  (protobuf, tipos MIT de `aurelia-steam-vent-proto`) y logon CM con
+  el refresh token obtenido. `-qr` en CLI (QR en terminal o evento
+  `qr_challenge` con `--json-progress`), `-login-only -qr` y
+  `qr:true` por FFI. Begin verificado en vivo contra Steam
+  (2027-01-01); el escaneo real y el scope del token para logon CM
+  quedan para la prueba física. Captcha de login con contraseña no
+  se puede responder: el protocolo no trae gid ni campo de respuesta
+  (sale exit 5 sugiriendo QR). Branch protegida
   sin password disponible: exit 4 con el mensaje de cómo pasarla;
   password rechazada o que no desbloquea la branch pedida: error de
   configuración (exit 2) listando las branches desbloqueadas, nunca
@@ -271,7 +279,7 @@ CM anónimo y rechazo de login inventado, sin credenciales reales):
   (credenciales, rate limit, captcha, Guard, token rechazado),
   normalizando las dos formas de aurelia (`LoginError` en el logon y
   `ApiError(EResult)` en la fase previa).
-- **QR no**: ver «Todavía no». Access token/licencias tampoco se
+- **QR sí** (ver arriba). Access token/licencias tampoco se
   exponen en la librería y no hacen falta para bajar depots.
 
 ## Uso

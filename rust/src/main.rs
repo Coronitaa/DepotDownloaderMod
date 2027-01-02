@@ -15,6 +15,30 @@ fn main() {
     std::process::exit(run());
 }
 
+/// Callback de challenge QR: con --json-progress emite el evento
+/// qr_challenge (URL + ASCII) por stdout; en humano dibuja el QR en
+/// stderr. La URL es secreto efimero: solo este canal de display.
+#[cfg(feature = "cm")]
+fn qr_challenge_callback(json: bool) -> std::sync::Arc<dyn Fn(&str) + Send + Sync> {
+    std::sync::Arc::new(move |url: &str| {
+        let ascii = depotdownloader_mod::cm::render_qr_terminal(url);
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"event":"qr_challenge","challenge_url":url,
+                    "qr_ascii":ascii})
+            );
+            let _ = std::io::stdout().flush();
+        } else {
+            eprintln!("Escanea este QR con la app de Steam:");
+            if let Some(ascii) = ascii {
+                eprint!("{ascii}");
+            }
+            eprintln!("{url}");
+        }
+    })
+}
+
 fn run() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&argv) {
@@ -39,16 +63,6 @@ fn run() -> i32 {
             return 2;
         }
     };
-    // QR: aurelia-steam-vent 0.9.0 no lo expone (sin API publica); no se
-    // finge. El camino con cuenta es -username, y aplica igual a depot,
-    // branch protegida, Workshop y -login-only (una sola costura CM).
-    if args.qr {
-        eprintln!(
-            "error: no implementado todavia en el motor Rust: login por QR \
-             (aurelia-steam-vent 0.9.0 no expone QR). Usa -username <cuenta>."
-        );
-        return 4;
-    }
     if let Some(mode) = auth_mode {
         return run_auth_mode(&args, mode);
     }
@@ -64,12 +78,21 @@ fn run() -> i32 {
         return 2;
     }
 
+    if args.qr && args.manifest_file.is_some() {
+        eprintln!("error: -qr requiere sesion CM; no se combina con -manifestfile");
+        return 2;
+    }
+    #[cfg(not(feature = "cm"))]
+    if args.qr {
+        eprintln!("error: -qr requiere la feature cm (default); este build es --no-default-features");
+        return 4;
+    }
     if args.username.is_some() && args.manifest_file.is_some() {
         eprintln!(
             "aviso: con -manifestfile no hay sesion CM; -username se ignora en esta corrida."
         );
     }
-    if args.username.is_none()
+    if args.username.is_none() && !args.qr
         && (args.remember_password || args.no_mobile || args.login_id.is_some())
     {
         eprintln!("aviso: -remember-password/-no-mobile/-loginid sin -username se ignoran.");
@@ -88,6 +111,8 @@ fn run() -> i32 {
         no_mobile: args.no_mobile,
         login_id: args.login_id,
         sidecar,
+        qr: args.qr,
+        on_qr_challenge: args.qr.then(|| qr_challenge_callback(args.json_progress)),
     };
     #[allow(unused_mut)] // sin feature cm nadie los reasigna
     let mut cm_cdn_bases: Vec<String> = Vec::new();
@@ -790,6 +815,8 @@ fn run_auth_mode(args: &depotdownloader_mod::cli::CliArgs, mode: AuthMode) -> i3
                     no_mobile: args.no_mobile,
                     login_id: args.login_id,
                     sidecar,
+                    qr: args.qr,
+                    on_qr_challenge: args.qr.then(|| qr_challenge_callback(json)),
                 };
                 match depotdownloader_mod::cm::login_only(&auth, &cancel) {
                     Ok(o) => {

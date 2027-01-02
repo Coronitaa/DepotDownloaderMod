@@ -61,7 +61,10 @@
  * -login-only -username <cuenta>), DDM_PASSWORD o DDM_PASSWORD_FILE
  * del proceso anfitrion. El FFI no hace prompts: Steam Guard solo por
  * confirmacion en la app (salvo no_mobile) o DDM_GUARD_CODE. QR
- * ("qr":true) devuelve 4: aurelia-steam-vent 0.9.0 no lo expone.
+ * ("qr":true, sin username): login escaneando con la app de Steam;
+ * emite {"event":"qr_challenge","challenge_url":...,"qr_ascii":...}
+ * por el callback en cada rotacion. La challenge_url es secreto
+ * efimero: mostrarla, nunca loguearla ni persistirla.
  * branch_password: si falta en el JSON se lee de DDM_BRANCH_PASSWORD
  * o DDM_BRANCH_PASSWORD_FILE del anfitrion, sin prompt. Ningun secreto
  * se loguea ni va en errores ni eventos. En Workshop legacy el archivo

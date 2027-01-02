@@ -67,6 +67,11 @@ pub fn validate_auth_mode(args: &CliArgs) -> Result<Option<AuthMode>, Error> {
         (args.auth_status, AuthMode::Status, "-auth-status"),
     ];
     let active: Vec<_> = modes.iter().filter(|(on, _, _)| *on).collect();
+    if args.qr && args.username.is_some() {
+        return Err(Error::Config(
+            "-qr no se combina con -username: la cuenta sale del escaneo".into(),
+        ));
+    }
     if active.is_empty() {
         return Ok(None);
     }
@@ -76,11 +81,22 @@ pub fn validate_auth_mode(args: &CliArgs) -> Result<Option<AuthMode>, Error> {
         ));
     }
     let (_, mode, flag) = active[0];
+    if args.qr && args.username.is_some() {
+        return Err(Error::Config(
+            "-qr no se combina con -username: la cuenta sale del escaneo".into(),
+        ));
+    }
+    if args.qr && *mode != AuthMode::LoginOnly {
+        return Err(Error::Config(
+            "-qr solo aplica a -login-only o a una descarga".into(),
+        ));
+    }
     if *mode == AuthMode::LoginOnly
+        && !args.qr
         && args.username.as_deref().map(str::trim).unwrap_or("").is_empty()
     {
         return Err(Error::Config(
-            "-login-only requiere -username <cuenta>".into(),
+            "-login-only requiere -username <cuenta> o -qr".into(),
         ));
     }
     // Nada de descarga en estos modos: combinarlos sería fingir que se
@@ -121,6 +137,7 @@ Uso: DepotDownloaderMod -app <id> [opciones]
      DepotDownloaderMod [-app <id>] -pubfile <id> -dir <path>   (Workshop)
      DepotDownloaderMod -app <id> -ugc <id> -dir <path>        (Workshop)
      DepotDownloaderMod -login-only -username <cuenta>   (solo login)
+     DepotDownloaderMod -login-only -qr                  (login QR)
      DepotDownloaderMod -logout [-username <cuenta>]     (borra sesion local)
      DepotDownloaderMod -auth-status [-username <cuenta>] (estado local)
 
@@ -172,8 +189,10 @@ Opciones compatibles con el CLI historico:
   -max-downloads <#>    Chunks concurrentes (default 8, max 32)
   -use-lancache         Rutear por LanCache local
   -remember-password    Persistir refresh token en el almacen de sesion
-  -qr                   Login por QR (no soportado: aurelia-steam-vent
-                        0.9.0 no expone QR; sale exit 4, usar -username)
+  -qr                   Login por QR con la app de Steam (sin -username;
+                        la cuenta sale del escaneo). Muestra el QR en
+                        terminal o evento qr_challenge con --json-progress.
+                        Con -remember-password guarda la sesion.
   -debug                Log detallado
   --json-progress       Progreso como JSON lines en stdout
   -V, --version         Version
@@ -208,7 +227,7 @@ honesto (exit 1, No valid depot key / No manifest request code) y con
 acepta la clave indexada por depot de workshop o por appId. Sin -dir,
 el depot va a depots/<depot>/<gid> y el legacy a workshop/<app>/<item>/.
 Salidas: 0 ok, 1 error, 2 uso/config, 3 cancelado, 4 no implementado
-(QR, branch protegida sin password), 5 fallo de autenticacion.
+(branch protegida sin password), 5 fallo de autenticacion.
 
 Cancelacion: Ctrl+C, o escribir 'cancel' en stdin. El proceso siempre
 termina y deja state de resume; nunca quedan procesos huerfanos.

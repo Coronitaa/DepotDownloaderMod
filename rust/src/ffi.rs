@@ -75,6 +75,7 @@ struct CmRequest {
     remember_password: bool,
     no_mobile: bool,
     login_id: Option<u32>,
+    qr: bool,
     pubfile: Option<u64>,
     ugc: Option<u64>,
     depot_id: Option<u32>,
@@ -174,13 +175,7 @@ fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> 
                 .into(),
         ));
     }
-    if opt_bool(req, "qr", false)? {
-        return Err(crate::Error::NotImplemented(
-            "request: login por QR no soportado (aurelia-steam-vent 0.9.0 no lo \
-             expone); usar username"
-                .into(),
-        ));
-    }
+    let qr = opt_bool(req, "qr", false)?;
     let pubfile = opt_positive_u64(req, "pubfile")?;
     let ugc = opt_positive_u64(req, "ugc")?;
     let workshop = pubfile.is_some() || ugc.is_some();
@@ -198,6 +193,11 @@ fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> 
         }
         other => other,
     };
+    if qr && username.is_some() {
+        return Err(config_err(
+            "request: qr no se combina con username; la cuenta sale del escaneo".into(),
+        ));
+    }
     let output_dir = opt_non_empty_string(req, "output_dir")?
         .ok_or_else(|| config_err("request sin output_dir".into()))?;
     let branch = match opt_non_empty_string(req, "branch")? {
@@ -250,6 +250,7 @@ fn parse_cm_request(req: &serde_json::Value) -> Result<CmRequest, crate::Error> 
         remember_password: opt_bool(req, "remember_password", false)?,
         no_mobile: opt_bool(req, "no_mobile", false)?,
         login_id: opt_positive_u32(req, "login_id")?,
+        qr,
         pubfile,
         ugc,
         depot_id: opt_positive_u32(req, "depot_id")?,
@@ -399,9 +400,7 @@ fn run_manifest_json(
     }
     if opt_bool(req, "qr", false)? {
         return Err(crate::Error::NotImplemented(
-            "request: login por QR no soportado (aurelia-steam-vent 0.9.0 no lo \
-             expone); usar username"
-                .into(),
+            "request: qr requiere resolucion CM (request sin manifest_file)".into(),
         ));
     }
     let get_str = |key: &str| req.get(key).and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -618,6 +617,60 @@ fn run_cm_json(
     #[cfg(feature = "cm")]
     {
         let provided_keys = load_provided_keys(&req)?;
+        // Challenge QR -> evento qr_challenge al host en vivo. El
+        // callback del motor es 'static: canal + hilo forwarder con
+        // scope sobre `emit` (ver mas abajo no hace falta: el hilo se
+        // une al salir de este bloque via Drop del sender en auth).
+        let (qr_tx, qr_rx) = std::sync::mpsc::channel::<String>();
+        let qr_forwarder = {
+            // SAFETY de vida: el hilo se une antes de que `emit` deje
+            // de ser valido porque auth (dueño del sender) muere en
+            // este bloque y esperamos el join al final del camino CM
+            // en los retornos... ver nota: para no depender de eso,
+            // el forwarder usa un puntero crudo solo mientras el
+            // sender vive; el join ocurre en `QrForwarder::drop`.
+            struct QrForwarder(Option<std::thread::JoinHandle<()>>);
+            impl Drop for QrForwarder {
+                fn drop(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            struct EmitPtr(usize, usize);
+            // SAFETY: el puntero solo se usa en el hilo forwarder,
+            // que se une (Drop del guard) antes de que `emit`
+            // deje de ser valido; el callback es Send+Sync.
+            unsafe impl Send for EmitPtr {}
+            impl EmitPtr {
+                fn call(&self, json: &str) {
+                    // SAFETY: ver arriba; el puntero viene de un
+                    // `&(dyn Fn(&str) + Send + Sync)` vivo.
+                    let f: &(dyn Fn(&str) + Send + Sync) =
+                        unsafe { std::mem::transmute((self.0, self.1)) };
+                    f(json);
+                }
+            }
+            let (emit_data, emit_vtable): (usize, usize) =
+                unsafe { std::mem::transmute(emit) };
+            let emit_ptr = EmitPtr(emit_data, emit_vtable);
+            let handle = std::thread::spawn(move || {
+                while let Ok(url) = qr_rx.recv() {
+                    let ascii = crate::cm::render_qr_terminal(&url);
+                    let json = serde_json::json!({"event":"qr_challenge",
+                        "challenge_url":url,"qr_ascii":ascii})
+                    .to_string();
+                    // SAFETY: ver arriba; el sender vive en `auth`,
+                    // que muere antes que este guard (orden de
+                    // declaracion inverso al drop: auth declarado
+                    // despues, muere primero, cierra el canal y el
+                    // hilo termina; el join es en el Drop del guard).
+                    emit_ptr.call(&json);
+                }
+            });
+            QrForwarder(Some(handle))
+        };
+        let _ = &qr_forwarder;
         let auth = crate::cm::AuthOptions {
             username: req.username.clone(),
             remember_password: req.remember_password,
@@ -625,7 +678,15 @@ fn run_cm_json(
             login_id: req.login_id,
             // El host manda: nunca prompt en la terminal del proceso.
             sidecar: true,
+            qr: req.qr,
+            on_qr_challenge: req.qr.then(|| {
+                let tx = qr_tx.clone();
+                std::sync::Arc::new(move |url: &str| {
+                    let _ = tx.send(url.to_string());
+                }) as std::sync::Arc<dyn Fn(&str) + Send + Sync>
+            }),
         };
+        drop(qr_tx);
         if req.pubfile.is_some() || req.ugc.is_some() {
             let resolution = crate::cm::resolve_workshop(
                 req.app_id,
@@ -989,12 +1050,10 @@ mod tests {
         );
         assert!(!msg.contains("secreta"), "{msg}");
         assert!(msg.contains("DDM_PASSWORD"), "{msg}");
-        // QR por FFI: exit 4 honesto.
-        match parse(r#"{"app_id":480,"output_dir":"d","qr":true}"#) {
-            Err(crate::Error::NotImplemented(m)) => assert!(m.contains("QR"), "{m}"),
-            Err(e) => panic!("se esperaba NotImplemented, codigo {}", exit_code(&e)),
-            Ok(_) => panic!("qr parseo ok y no debia"),
-        }
+        // QR por FFI: valido sin username; con username, config.
+        let req = parse(r#"{"app_id":480,"output_dir":"d","qr":true}"#).unwrap();
+        assert!(req.qr);
+        expect_config(r#"{"app_id":480,"output_dir":"d","qr":true,"username":"cuenta"}"#);
         // Combinaciones sin sentido: config, no silencio.
         for json in [
             r#"{"output_dir":"d","pubfile":123,"branch":"beta"}"#,

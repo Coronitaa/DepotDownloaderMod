@@ -63,7 +63,7 @@ fn cm_invalido_es_config_2() {
 }
 
 #[test]
-fn cm_password_json_y_qr_rechazados_sin_red() {
+fn cm_password_json_y_qr_combos_rechazados_sin_red() {
     // Password de cuenta por JSON: config 2, sin filtrar el valor.
     let (code, events, last_error) = run(
         r#"{"app_id":480,"output_dir":"d","username":"alguien","password":"secreta"}"#,
@@ -72,9 +72,16 @@ fn cm_password_json_y_qr_rechazados_sin_red() {
     assert_eq!(code, 2);
     assert!(events.is_empty());
     assert!(!last_error.contains("secreta"), "{last_error}");
-    // QR: no implementado honesto, codigo 4.
+    // QR + username: config 2 (la cuenta sale del escaneo).
     let (code, events, _) = run(
-        r#"{"app_id":480,"output_dir":"d","qr":true}"#,
+        r#"{"app_id":480,"output_dir":"d","qr":true,"username":"alguien"}"#,
+        std::ptr::null_mut(),
+    );
+    assert_eq!(code, 2);
+    assert!(events.is_empty());
+    // QR con manifest local: no hay CM donde usarlo, 4.
+    let (code, events, _) = run(
+        r#"{"manifest_file":"x.manifest","cdn_base":"http://127.0.0.1","output_dir":"d","qr":true}"#,
         std::ptr::null_mut(),
     );
     assert_eq!(code, 4);
@@ -97,6 +104,7 @@ fn cm_cuenta_y_workshop_precancelados_es_3_sin_red() {
         r#"{"app_id":480,"output_dir":"d","username":"alguien","branch":"beta"}"#,
         r#"{"output_dir":"d","pubfile":123}"#,
         r#"{"app_id":440,"output_dir":"d","ugc":456,"username":"alguien"}"#,
+        r#"{"app_id":480,"output_dir":"d","qr":true}"#,
     ] {
         // SAFETY: token creado, cancelado y liberado por la API FFI.
         let token = ddm_cancel_token_new();

@@ -61,6 +61,11 @@ use steam_vent_proto::steammessages_clientserver_appinfo::{
     CMsgClientPICSPrivateBetaRequest, CMsgClientPICSPrivateBetaResponse,
     CMsgClientPICSProductInfoRequest, CMsgClientPICSProductInfoResponse,
 };
+use steam_vent_proto::steammessages_auth_steamclient::{
+    CAuthentication_BeginAuthSessionViaQR_Request, CAuthentication_BeginAuthSessionViaQR_Response,
+    CAuthentication_DeviceDetails, CAuthentication_PollAuthSessionStatus_Request,
+    CAuthentication_PollAuthSessionStatus_Response, EAuthTokenPlatformType,
+};
 use steam_vent_proto::steammessages_contentsystem_steamclient::CContentServerDirectory_GetManifestRequestCode_Request;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -835,13 +840,66 @@ fn proxy_from_env() -> Option<(Option<String>, String)> {
 /// Sin `-username` la
 /// sesión es anónima como siempre; con cuenta se intenta primero el
 /// refresh token guardado y después contraseña (ver `auth`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AuthOptions {
     pub username: Option<String>,
     pub remember_password: bool,
     pub no_mobile: bool,
     pub login_id: Option<u32>,
     pub sidecar: bool,
+    /// Login por QR (sin username): begin/poll HTTP propio contra
+    /// IAuthenticationService y logon CM con el refresh token obtenido.
+    pub qr: bool,
+    /// Recibe cada challenge URL (también al rotar) para mostrarla.
+    /// Es un secreto efímero: solo canal de display, nunca logs/disco.
+    pub on_qr_challenge: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for AuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthOptions")
+            .field("username", &self.username)
+            .field("remember_password", &self.remember_password)
+            .field("no_mobile", &self.no_mobile)
+            .field("login_id", &self.login_id)
+            .field("sidecar", &self.sidecar)
+            .field("qr", &self.qr)
+            .field("on_qr_challenge", &self.on_qr_challenge.is_some())
+            .finish()
+    }
+}
+
+/// Renderiza la challenge URL como QR de terminal (half-blocks con
+/// quiet zone). `None` si no se puede codificar.
+pub fn render_qr_terminal(url: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
+        .ok()?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let dark = |x: i32, y: i32| -> bool {
+        if x < 0 || y < 0 || x as usize >= width || y as usize >= width {
+            return false;
+        }
+        colors[y as usize * width + x as usize] == qrcode::Color::Dark
+    };
+    let quiet = 4i32;
+    let mut out = String::new();
+    let mut y = -quiet;
+    while y < width as i32 + quiet {
+        for x in -quiet..width as i32 + quiet {
+            let top = dark(x, y);
+            let bottom = dark(x, y + 1);
+            out.push(match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        out.push('\n');
+        y += 2;
+    }
+    Some(out)
 }
 
 /// Deadline total de login (confirmación en app incluida). Override con
@@ -884,8 +942,10 @@ fn map_eresult(result: EResult) -> Error {
              antes de reintentar"
         )),
         EResult::NeedCaptcha => Error::Auth(
-            "Steam exige captcha (NeedCaptcha) y esta vía no puede responderlo; \
-             esperá un rato o iniciá sesión una vez desde el cliente de Steam"
+            "Steam exige captcha (NeedCaptcha) y el login con contraseña no \
+             puede responderlo (el protocolo no trae gid ni campo de \
+             respuesta); esperá un rato, iniciá sesión por QR (-qr) o una \
+             vez desde el cliente de Steam"
                 .into(),
         ),
         EResult::AccountLoginDeniedNeedTwoFactor
@@ -1219,6 +1279,12 @@ enum PreparedAuth {
         no_mobile: bool,
         sidecar: bool,
     },
+    Qr {
+        store: SessionStore,
+        login_id: Option<u32>,
+        remember_password: bool,
+        on_qr_challenge: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    },
 }
 
 impl PreparedAuth {
@@ -1227,6 +1293,7 @@ impl PreparedAuth {
             PreparedAuth::Anonymous => "anonymous",
             PreparedAuth::Token { .. } => "refresh_token",
             PreparedAuth::Password { .. } => "password",
+            PreparedAuth::Qr { .. } => "qr",
         }
     }
     fn account(&self) -> Option<String> {
@@ -1234,6 +1301,8 @@ impl PreparedAuth {
             PreparedAuth::Anonymous => None,
             PreparedAuth::Token { account, .. } => Some(account.clone()),
             PreparedAuth::Password { account, .. } => Some(account.clone()),
+            // La cuenta QR se conoce recién en el poll.
+            PreparedAuth::Qr { .. } => None,
         }
     }
 }
@@ -1292,6 +1361,19 @@ fn prepare_password(
 }
 
 fn prepare_initial(auth: &AuthOptions) -> Result<PreparedAuth, Error> {
+    if auth.qr {
+        if auth.username.is_some() {
+            return Err(Error::Config(
+                "-qr no se combina con -username: la cuenta sale del escaneo".into(),
+            ));
+        }
+        return Ok(PreparedAuth::Qr {
+            store: SessionStore::from_env_or_default(),
+            login_id: auth.login_id,
+            remember_password: auth.remember_password,
+            on_qr_challenge: auth.on_qr_challenge.clone(),
+        });
+    }
     let Some(account) = auth.username.as_deref().filter(|u| !u.trim().is_empty()) else {
         if auth.username.is_some() {
             return Err(Error::Config("-username no puede estar vacío".into()));
@@ -1340,12 +1422,219 @@ impl From<Error> for AttemptError {
     }
 }
 
+/// Base del servicio de auth QR. Override `DDM_QR_AUTH_BASE` solo para
+/// fixture loopback en tests; en producción es api.steampowered.com.
+fn qr_auth_base() -> Result<String, Error> {
+    match std::env::var("DDM_QR_AUTH_BASE") {
+        Ok(v) if !v.trim().is_empty() => {
+            let v = v.trim().trim_end_matches('/').to_string();
+            let loopback = v.starts_with("http://127.0.0.1")
+                || v.starts_with("http://localhost")
+                || v.starts_with("http://[::1]");
+            if v.starts_with("https://") || loopback {
+                Ok(v)
+            } else {
+                Err(Error::Config(
+                    "DDM_QR_AUTH_BASE debe ser https o http loopback".into(),
+                ))
+            }
+        }
+        _ => Ok("https://api.steampowered.com".into()),
+    }
+}
+
+fn qr_http_client() -> Result<reqwest::Client, Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("DepotDownloaderMod");
+    if let Some((userinfo, hostport)) = proxy_from_env() {
+        let url = match userinfo {
+            Some(u) => format!("http://{u}@{hostport}"),
+            None => format!("http://{hostport}"),
+        };
+        if let Ok(proxy) = reqwest::Proxy::https(url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| Error::Network(format!("cliente HTTP QR: {e}")))
+}
+
+/// POST protobuf a IAuthenticationService: form
+/// `input_protobuf_encoded` base64, respuesta protobuf binaria y
+/// EResult en el header `x-eresult` (verificado en vivo 2027-01-01:
+/// BeginAuthSessionViaQR responde 200/eresult 1 con challenge s.team).
+async fn qr_post<Req, Resp>(client: &reqwest::Client, base: &str, method: &str, req: &Req) -> Result<Resp, Error>
+where
+    Req: steam_vent_proto::protobuf::Message,
+    Resp: steam_vent_proto::protobuf::Message,
+{
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        req.write_to_bytes()
+            .map_err(|e| Error::Network(format!("serializar {method}: {e}")))?,
+    );
+    // Sin feature `form` de reqwest: cuerpo urlencoded a mano
+    // (base64 solo necesita escapar +, / y =).
+    let body = format!(
+        "input_protobuf_encoded={}",
+        encoded.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")
+    );
+    let resp = client
+        .post(format!("{base}/IAuthenticationService/{method}/v1/"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| Error::Network(format!("{method}: {e}")))?;
+    let status = resp.status();
+    let eresult = resp
+        .headers()
+        .get("x-eresult")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i32>().ok());
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| Error::Network(format!("{method}: leer respuesta: {e}")))?;
+    if body.len() > 1024 * 1024 {
+        return Err(Error::Network(format!("{method}: respuesta demasiado grande")));
+    }
+    match eresult {
+        Some(1) => {}
+        Some(code) => {
+            return Err(match EResult::try_from(code) {
+                Ok(result) => map_eresult(result),
+                Err(_) => Error::Auth(format!("{method} rechazado por Steam (EResult {code})")),
+            });
+        }
+        None if !status.is_success() => {
+            return Err(Error::Network(format!(
+                "{method}: HTTP {} sin x-eresult",
+                status.as_u16()
+            )));
+        }
+        None => {}
+    }
+    Resp::parse_from_bytes(&body)
+        .map_err(|e| Error::Network(format!("{method}: respuesta protobuf inválida: {e}")))
+}
+
+fn valid_challenge_url(url: &str) -> bool {
+    if url.len() > 512 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    host == "s.team" || host.ends_with(".steampowered.com") || host == "steampowered.com"
+}
+
+struct QrTokens {
+    account: String,
+    refresh_token: String,
+    guard_data: Option<String>,
+}
+
+/// Begin + poll QR hasta que el teléfono confirma. Un solo begin por
+/// corrida (sin reintentos que disparen rate limit); el poll respeta
+/// el interval de Steam, rota challenge/client_id y cancela con el
+/// token o al vencer el deadline de login.
+async fn qr_begin_poll(
+    on_challenge: Option<&Arc<dyn Fn(&str) + Send + Sync>>,
+    cancel: &CancelToken,
+) -> Result<QrTokens, Error> {
+    let base = qr_auth_base()?;
+    let client = qr_http_client()?;
+    let mut device = CAuthentication_DeviceDetails::new();
+    device.device_friendly_name = Some("DepotDownloaderMod".into());
+    device.platform_type = Some(steam_vent_proto::protobuf::EnumOrUnknown::new(
+        EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient,
+    ));
+    let mut begin = CAuthentication_BeginAuthSessionViaQR_Request::new();
+    begin.device_friendly_name = Some("DepotDownloaderMod".into());
+    begin.platform_type = Some(steam_vent_proto::protobuf::EnumOrUnknown::new(
+        EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient,
+    ));
+    begin.device_details = steam_vent_proto::protobuf::MessageField::some(device);
+    begin.website_id = Some("Client".into());
+    check_cancel(cancel)?;
+    let begin_resp: CAuthentication_BeginAuthSessionViaQR_Response =
+        qr_post(&client, &base, "BeginAuthSessionViaQR", &begin).await?;
+    let mut client_id = begin_resp
+        .client_id
+        .ok_or_else(|| Error::Auth("BeginAuthSessionViaQR sin client_id".into()))?;
+    let request_id = begin_resp
+        .request_id
+        .clone()
+        .ok_or_else(|| Error::Auth("BeginAuthSessionViaQR sin request_id".into()))?;
+    let interval = Duration::from_secs_f32(begin_resp.interval.unwrap_or(5.0).clamp(1.0, 30.0));
+    let mut challenge = begin_resp.challenge_url.clone().unwrap_or_default();
+    if !valid_challenge_url(&challenge) {
+        return Err(Error::Auth(
+            "BeginAuthSessionViaQR devolvió una challenge URL no válida".into(),
+        ));
+    }
+    if let Some(cb) = on_challenge {
+        cb(&challenge);
+    }
+    let deadline = std::time::Instant::now() + login_deadline();
+    loop {
+        check_cancel(cancel)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Auth(
+                "login QR no completado en el plazo; el código expiró, reintentá".into(),
+            ));
+        }
+        tokio::time::sleep(interval).await;
+        check_cancel(cancel)?;
+        let mut poll = CAuthentication_PollAuthSessionStatus_Request::new();
+        poll.client_id = Some(client_id);
+        poll.request_id = Some(request_id.clone());
+        let resp: CAuthentication_PollAuthSessionStatus_Response =
+            qr_post(&client, &base, "PollAuthSessionStatus", &poll).await?;
+        if let Some(url) = resp.agreement_session_url.as_deref().filter(|u| !u.is_empty()) {
+            let _ = url;
+            return Err(Error::Auth(
+                "Steam pide aceptar un acuerdo en el navegador para completar el login QR".into(),
+            ));
+        }
+        if let (Some(token), Some(account)) = (
+            resp.refresh_token.as_deref().filter(|t| !t.is_empty()),
+            resp.account_name.as_deref().filter(|a| !a.is_empty()),
+        ) {
+            return Ok(QrTokens {
+                account: account.to_string(),
+                refresh_token: token.to_string(),
+                guard_data: resp.new_guard_data.clone().filter(|g| !g.is_empty()),
+            });
+        }
+        if let Some(new_id) = resp.new_client_id {
+            client_id = new_id;
+        }
+        if let Some(new_url) = resp.new_challenge_url.as_deref().filter(|u| !u.is_empty()) {
+            if !valid_challenge_url(new_url) {
+                return Err(Error::Auth(
+                    "PollAuthSessionStatus devolvió una challenge URL no válida".into(),
+                ));
+            }
+            if new_url != challenge {
+                challenge = new_url.to_string();
+                if let Some(cb) = on_challenge {
+                    cb(&challenge);
+                }
+            }
+        }
+    }
+}
+
 async fn login_prepared(
     prepared: &PreparedAuth,
     cancel: &CancelToken,
-) -> Result<Arc<Connection>, AttemptError> {
+) -> Result<(Arc<Connection>, Option<String>), AttemptError> {
     match prepared {
-        PreparedAuth::Anonymous => Ok(connect_anonymous(cancel).await?),
+        PreparedAuth::Anonymous => Ok((connect_anonymous(cancel).await?, None)),
         PreparedAuth::Token {
             token_raw,
             login_id,
@@ -1367,7 +1656,7 @@ async fn login_prepared(
             )
             .await?;
             match result {
-                Ok(conn) => Ok(Arc::new(conn)),
+                Ok(conn) => Ok((Arc::new(conn), None)),
                 Err(e) if is_credential_rejection(&e) => {
                     Err(AttemptError::TokenRejected(map_connection_error(e)))
                 }
@@ -1421,7 +1710,47 @@ async fn login_prepared(
             }
             // Sin -remember-password no se persiste el refresh token;
             // el guard_data ya lo guardó SessionGuardStore durante el login.
-            Ok(Arc::new(conn))
+            Ok((Arc::new(conn), None))
+        }
+        PreparedAuth::Qr {
+            store,
+            login_id,
+            remember_password,
+            on_qr_challenge,
+        } => {
+            let tokens = qr_begin_poll(on_qr_challenge.as_ref(), cancel).await?;
+            let account = tokens.account.clone();
+            let token = RefreshToken::new(tokens.refresh_token.clone()).map_err(|_| {
+                AttemptError::Other(Error::Auth(
+                    "el refresh token del login QR es inválido".into(),
+                ))
+            })?;
+            let machine_id = store.ensure_machine_id(&account)?;
+            let login_id = login_id.unwrap_or_else(|| derive_login_id(&machine_id));
+            let server_list = discover_server_list(cancel).await?;
+            let unauth = connect_unauthenticated(&server_list, cancel).await?;
+            check_cancel(cancel)?;
+            let result = with_cancel_deadline(
+                unauth.login_with_refresh_token_and_logon_id(&token, login_id),
+                cancel,
+                login_deadline(),
+            )
+            .await?;
+            let conn = result.map_err(|e| AttemptError::Other(map_connection_error(e)))?;
+            if *remember_password {
+                let steam_id = conn.steam_id().steam64();
+                if let Err(e) = store.set_refresh_token(
+                    &account,
+                    Some(conn.refresh_token().token().to_string()),
+                    Some(steam_id),
+                ) {
+                    eprintln!("aviso: login QR ok pero no se pudo guardar el refresh token: {e}");
+                }
+                if let Some(guard) = &tokens.guard_data {
+                    let _ = store.set_guard_data(&account, guard.clone());
+                }
+            }
+            Ok((Arc::new(conn), Some(account)))
         }
     }
 }
@@ -1449,11 +1778,11 @@ async fn connect_session(
     prepared: &PreparedAuth,
     cancel: &CancelToken,
 ) -> Result<Session, AttemptError> {
-    let connection = login_prepared(prepared, cancel).await?;
+    let (connection, learned_account) = login_prepared(prepared, cancel).await?;
     let steam_id = connection.steam_id().steam64();
     Ok(Session {
         connection,
-        account: prepared.account(),
+        account: learned_account.or_else(|| prepared.account()),
         steam_id: (steam_id != 0).then_some(steam_id),
         via: prepared.via(),
     })
@@ -2413,21 +2742,34 @@ pub struct LoginOutcome {
 /// es dejar la sesión guardada para las corridas siguientes; si el
 /// token no se pudo persistir es error, no éxito a medias.
 pub fn login_only(auth: &AuthOptions, cancel: &CancelToken) -> Result<LoginOutcome, Error> {
-    let account = auth
+    if auth.qr && auth.username.is_some() {
+        return Err(Error::Config(
+            "-qr no se combina con -username: la cuenta sale del escaneo".into(),
+        ));
+    }
+    let known_account = auth
         .username
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .ok_or_else(|| Error::Config("login-solo requiere -username <cuenta>".into()))?
-        .to_string();
+        .map(str::to_string);
+    if known_account.is_none() && !auth.qr {
+        return Err(Error::Config(
+            "login-solo requiere -username <cuenta> o -qr".into(),
+        ));
+    }
     let auth = AuthOptions {
-        username: Some(account.clone()),
+        username: known_account.clone(),
         remember_password: true,
         ..auth.clone()
     };
-    let (steam_id, via) = run_with_session(&auth, cancel, move |session| async move {
-        Ok((session.steam_id, session.via))
-    })?;
+    let (steam_id, via, session_account) =
+        run_with_session(&auth, cancel, move |session| async move {
+            Ok((session.steam_id, session.via, session.account.clone()))
+        })?;
+    let account = session_account
+        .or(known_account)
+        .ok_or_else(|| Error::Auth("login sin cuenta identificada".into()))?;
     let token_saved = SessionStore::from_env_or_default()
         .refresh_token(&account)?
         .is_some();
@@ -2854,5 +3196,99 @@ mod tests {
         assert_eq!(derive_login_id("abc"), derive_login_id("abc"));
         assert_ne!(derive_login_id("abc"), 0);
         assert_ne!(derive_login_id("abc"), derive_login_id("abd"));
+    }
+
+    #[test]
+    fn qr_challenge_url_y_render() {
+        assert!(valid_challenge_url("https://s.team/q/abc123"));
+        assert!(valid_challenge_url("https://store.steampowered.com/q/x"));
+        assert!(!valid_challenge_url("http://s.team/q/abc"));
+        assert!(!valid_challenge_url("https://evil.example/q/abc"));
+        assert!(!valid_challenge_url("https://s.team/q/a b"));
+        let ascii = render_qr_terminal("https://s.team/q/abc123").unwrap();
+        assert!(ascii.contains('█') || ascii.contains('▀'));
+        assert!(ascii.lines().count() > 10);
+    }
+
+    #[test]
+    fn qr_begin_poll_fixture_rotacion_y_exito() {
+        use steam_vent_proto::protobuf::Message as _;
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut begin = CAuthentication_BeginAuthSessionViaQR_Response::new();
+        begin.client_id = Some(111);
+        begin.challenge_url = Some("https://s.team/q/uno".into());
+        begin.request_id = Some(vec![1u8; 16]);
+        begin.interval = Some(0.0);
+        let mut poll1 = CAuthentication_PollAuthSessionStatus_Response::new();
+        poll1.new_client_id = Some(222);
+        poll1.new_challenge_url = Some("https://s.team/q/dos".into());
+        let mut poll2 = CAuthentication_PollAuthSessionStatus_Response::new();
+        poll2.refresh_token = Some("token-de-fixture".into());
+        poll2.account_name = Some("cuenta_qr".into());
+        poll2.new_guard_data = Some("guard-fixture".into());
+        let bodies = vec![
+            begin.write_to_bytes().unwrap(),
+            poll1.write_to_bytes().unwrap(),
+            poll2.write_to_bytes().unwrap(),
+        ];
+        let server = std::thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Leer headers + body segun content-length.
+                let mut need = None::<usize>;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if need.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len: usize = head.lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            need = Some(pos + 4 + len);
+                        }
+                    }
+                    if let Some(total) = need {
+                        if buf.len() >= total { break; }
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nx-eresult: 1\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        std::env::set_var("DDM_QR_AUTH_BASE", format!("http://{addr}"));
+        std::env::remove_var("https_proxy");
+        std::env::remove_var("HTTPS_PROXY");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cb = seen.clone();
+        let cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |url: &str| {
+            seen_cb.lock().unwrap().push(url.to_string());
+        });
+        let cancel = CancelToken::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(qr_begin_poll(Some(&cb), &cancel));
+        std::env::remove_var("DDM_QR_AUTH_BASE");
+        server.join().unwrap();
+        let tokens = result.unwrap();
+        assert_eq!(tokens.account, "cuenta_qr");
+        assert_eq!(tokens.refresh_token, "token-de-fixture");
+        assert_eq!(tokens.guard_data.as_deref(), Some("guard-fixture"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["https://s.team/q/uno".to_string(), "https://s.team/q/dos".to_string()]
+        );
     }
 }

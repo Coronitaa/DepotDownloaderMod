@@ -1,4 +1,4 @@
-//! Contrato CLI de autenticación sin red: QR exit 4 honesto, modos
+//! Contrato CLI de autenticación sin red: QR (combos inválidos exit 2), modos
 //! `-login-only`/`-logout`/`-auth-status` locales y rechazos de
 //! secretos por argv sin filtrar el valor.
 
@@ -38,17 +38,17 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
-fn qr_exit_4_honesto_sin_red() {
+fn qr_combos_invalidos_exit_2_sin_red() {
     let (session, dir) = temp_session("qr");
     for args in [
         vec!["-qr"],
-        vec!["-app", "480", "-qr"],
         vec!["-login-only", "-username", "cuenta", "-qr"],
+        vec!["-logout", "-qr"],
+        vec!["-app", "480", "-username", "cuenta", "-qr"],
+        vec!["-app", "480", "-manifestfile", "x.manifest", "-qr"],
     ] {
         let out = run(&args, &session);
-        assert_eq!(out.status.code(), Some(4), "{args:?}: {}", stderr(&out));
-        assert!(stderr(&out).contains("QR"), "{args:?}");
-        assert!(stderr(&out).contains("-username"), "{args:?}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
     }
     std::fs::remove_dir_all(&dir).ok();
 }

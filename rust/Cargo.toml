@@ -38,6 +38,7 @@ cm = [
     "dep:reqwest",
     "dep:aurelia-steam-vent-proto",
     "dep:keyvalues-parser",
+    "dep:qrcode",
 ]
 
 [dependencies]
@@ -77,6 +78,9 @@ reqwest = { version = "0.13", features = ["rustls"], optional = true }
 aurelia-steam-vent-proto = { version = "=0.7.0", optional = true }
 # Parser KeyValues de appinfo PICS (mismo que usa aurelia-cdn), MIT OR Apache-2.0.
 keyvalues-parser = { version = "=0.2.4", optional = true }
+# Render QR en terminal para login -qr. MIT OR Apache-2.0, sin features
+# (no arrastra el stack de imagen).
+qrcode = { version = "0.14", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3
